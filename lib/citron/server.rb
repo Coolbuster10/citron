@@ -9,15 +9,31 @@ module Citron
   class Server
     class Timings
       attr_reader :predicted_n
+      # Called with llama.cpp's prompt_progress fields during prefill.
+      attr_accessor :on_progress
 
       def start_prompt(fresh, cached)
         @prompt_n, @cache_n = fresh, cached
         @predicted_n = 0
         @start = clock
+        @processed = cached
+        report_progress
+      end
+
+      def advance_prompt(n)
+        @processed += n
+        report_progress
       end
 
       def finish_prompt
         @decode_start = clock
+        @processed = @cache_n + @prompt_n
+        report_progress
+      end
+
+      private def report_progress
+        @on_progress&.call(total: @cache_n + @prompt_n, cache: @cache_n, processed: @processed,
+                           time_ms: (clock - @start).round)
       end
 
       def record_token
@@ -182,6 +198,8 @@ module Citron
       raise ArgumentError, 'stream must be boolean' unless [true,false].include?(stream)
       live_timings = data.fetch('timings_per_token', false)
       raise ArgumentError, 'timings_per_token must be boolean' unless [true,false].include?(live_timings)
+      progress = data.fetch('return_progress', false)
+      raise ArgumentError, 'return_progress must be boolean' unless [true,false].include?(progress)
       options = data.slice(*SAMPLE_FIELDS).transform_keys(&:to_sym)
       options[:repetition_penalty] ||= data['repeat_penalty'] if data.key?('repeat_penalty')
       raise ArgumentError, 'sampling parameters must be numeric' unless options.values.all? { |v| v.is_a?(Numeric) }
@@ -231,13 +249,14 @@ module Citron
         end
       end
       if stream
-        stream_response(res, base, chat, stream_options['include_usage'], live_timings && timings, generate)
+        stream_response(res, base, chat, stream_options['include_usage'], live_timings && timings, generate,
+                        progress && timings)
       else
         complete_response(res, base, chat, generate)
       end
     end
 
-    def stream_response(res, base, chat, include_usage, live_timings, generate)
+    def stream_response(res, base, chat, include_usage, live_timings, generate, progress = nil)
       res['Content-Type'] = 'text/event-stream'
       res['Cache-Control'] = 'no-cache'
       res.chunked = true
@@ -250,6 +269,13 @@ module Citron
           send_event.call(event)
         end
         chunk.call(:role, 'assistant', nil) if chat
+        # With return_progress, report prefill progress as llama-server does.
+        if progress
+          progress.on_progress = lambda do |fields|
+            choice = chat ? {delta: {}} : {text: ''}
+            send_event.call(base.merge(choices: [choice.merge(index: 0, finish_reason: nil)], prompt_progress: fields))
+          end
+        end
         reason, usage, stats = generate.call { |field,value| chunk.call(field, value, nil, live_timings && live_timings.to_h) }
         chunk.call(nil,nil,reason,stats)
         send_event.call(base.merge(choices: [], usage: usage, timings: stats)) if include_usage
