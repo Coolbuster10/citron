@@ -98,6 +98,32 @@
   device ownership; the output heads of fine-tunes may differ, so the same drafter file is not enough for
   compatibility. Reloading it is ~0.5 GiB of ~13.5 GiB, about 4% of a swap.
 
+## Clients and observability (goal 4)
+
+- One log line per request, in FastFlowLM's format so `llm watch`'s `FLM_RE` parses it, then extras:
+  `Request done: prompt N tokens (X cached) (prefill S s, T tok/s), generated G tokens (decode S s, T tok/s),
+  kv U/M, model NAME, draft on, accepted A/P (Q%), id ID` (`draft off` without a drafter or when the
+  governor kept it off). N is the whole prompt, prefill tok/s counts the uncached part; kv U = prompt +
+  generated, M = context size.
+- Reasoning effort precedence: request `reasoning_effort` > `chat_template_kwargs.reasoning_effort` >
+  `chat_template_kwargs.enable_thinking` (high/off) > the model's default. OpenAI names map onto Qwen 4's
+  levels: none/minimal -> off, medium -> high; unknown values are a 400.
+- Streaming tool calls checked live (OpenCode-style tools): two parallel calls get indices 0 and 1 and
+  their own ids; a 3,256-character argument streams as valid JSON; finish_reason tool_calls.
+- Anthropic Messages API: `POST /v1/messages` (and `/v1/messages/count_tokens`), in `lib/citron/anthropic.rb`
+  over the chat pipeline. System (string, blocks, and Claude Code's mid-conversation system messages),
+  text and image blocks, tool_use / tool_result, thinking blocks from the reasoning, streaming events
+  (message_start, content blocks with thinking/text/input_json deltas, message_delta, message_stop).
+  Effort: thinking.enabled budget <= 2048 -> low else high; disabled -> off; adaptive keeps the model's
+  default unless output_config.effort is given (max -> xhigh). tool_choice any/tool act like auto.
+  - Prompt-cache fidelity for Claude Code (checked with Claude Code 2.1.316, `ANTHROPIC_BASE_URL`): its
+    first system block, `x-anthropic-billing-header: ...cch=<hash>`, changes per request and is dropped;
+    a thinking block's signature carries its text (`citron1:` + deflate/base64), so with
+    `display: "omitted"` the client still returns the exact turn. Result: turns after the first reuse
+    the whole conversation (19,871 of 19,944 tokens cached, prefill 0.9 s instead of ~21 s).
+  - Claude Code needs `ANTHROPIC_MODEL` (and `ANTHROPIC_SMALL_FAST_MODEL`) set to a served name with a
+    config; its system prompt and tools are ~17.5K tokens, so give that model a context of 64K.
+
 ## Prefill timing noise
 
 - Wall-clock prefill varies ±25% between identical runs; GPU time per batch varies ±5%. The difference is
@@ -116,12 +142,19 @@
   Re-run all three after the ntfs3 switch and on Linux 7.4 (AMD PerfOpt).
 - Kept: `delta_tokens: 256` for the 880M. A DeltaNet prefill scan longer than ~1024 tokens stops fitting
   the caches (2048 tokens: 2.2x the per-token cost of 1024); split scans are bit-identical.
-- 880M default since 2026-12-14 (user's decision): 64 lanes per row for decode and verification, wave64
-  (+2.3% decode, +3.6% DFlash2). The reduction order changes, so temperature-0 output differs from
+- 880M default since 2026-12-14 (user's decision): 64 lanes per row in the decode matrix-vector kernel,
+  wave64 required (+2.3% decode). The reduction order changes, so temperature-0 output differs from
   upstream wherever two tokens are nearly tied. First differing output token (re-tokenized outputs):
-  summary prompt token 19 (upstream " on", 880M " (~"); DFlash2 summary token 2 ("Summary" vs "One");
+  summary prompt token 19 (upstream " on", 880M " (~"); DFlash2 summary token 58 (" via" vs " with");
   code prompt token 28 ("require" vs "class"); RFC 32-token answer identical.
-  - References: `test/reference-880m/*.txt` (880M default) and `test/reference-880m/exact/*.txt`
+- Open issue: 64 lanes in verification (`verify_lanes=64`, tile_prompt with 8 tokens per tile) makes
+  DFlash2 output vary between runs (4 runs, 4 outputs), also with wave64 required; 32 lanes, and
+  `exact`, are deterministic. Cause not found (the compact-format loaders index by block, no shuffles).
+  It is not in the 880M default; its "+2.3% DFlash2" was measured on that faulty path. The first
+  880M references saved DFlash2 outputs of it; they were re-saved and reproduce (3 models, twice each).
+- Pipelines with 64 lanes per row now require subgroup size 64 (`add_wave64_variant`): without a
+  required size Vulkan may pick one per dispatch.
+  - References: `test/reference-880m/base/*.txt` (880M default) and `test/reference-880m/base/exact/*.txt`
     (upstream-identical). `diagnostics/check-880m --models-dir DIR --rfc rfc9113.txt [--exact]` runs the
     four checks; `--save` replaces the references after an intended change.
   - Opt out: `CITRON_TUNE=exact` (no device entry: upstream shapes and output; more keys may follow,

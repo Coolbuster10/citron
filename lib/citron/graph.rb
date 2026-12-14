@@ -93,7 +93,8 @@ module Citron
         end
         shader = File.binread(shader_path('tile_matvec'))
         @tuning = Tuning.for(Compute.device_name(ctx))
-        loader = @tuning[:matvec_wave] == 64 ? :add_variant : variant_loader('tile_matvec')
+        # 64 lanes per row reduce across a whole wave64: require that subgroup size.
+        loader = @tuning[:matvec_wave] == 64 ? :add_wave64_variant : variant_loader('tile_matvec')
         @matvec_kernels = {}
         @variants.each do |formats,id|
           set_masks&.call(id)
@@ -108,7 +109,8 @@ module Citron
             status = if formats && k == 'tile_prompt'
                        # Eight tokens per weight tile, as in verification.
                        @matvec_kernels[id] = [formats.first, @tuning[:verify_lanes]]
-                       Compute.public_send(variant_loader(k),ctx,code,code.bytesize,3,(formats+[@tuning[:verify_lanes]]).pack('L3'))
+                       loader = @tuning[:verify_lanes] == 64 ? :add_wave64_variant : variant_loader(k)
+                       Compute.public_send(loader,ctx,code,code.bytesize,3,(formats+[@tuning[:verify_lanes]]).pack('L3'))
                      elsif formats
                        Compute.public_send(variant_loader(k),ctx,code,code.bytesize,2,formats.pack('L2'))
                      elsif %w[prompt_attention qwen4_delta_wave qwen4_scores_matrix qwen4_small_wmma qwen4_hc_wmma qwen4_dense_wmma qwen4_sparse_matrix qwen4_sparse_gated qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt].include?(k)

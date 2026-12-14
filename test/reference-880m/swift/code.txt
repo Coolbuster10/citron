@@ -1,0 +1,28 @@
+Here's a complete solution with the parser, custom exceptions, and tests:
+
+```ruby
+# http_parser.rb
+
+class HttpParseError < StandardError; end
+class MalformedRequestLineError < HttpParseError; end
+class MalformedHeaderError < HttpParseError; end
+
+module HttpParser
+  # Parses an HTTP/1.1 request (request line + headers) from a String.
+  #
+  # Returns a Hash:
+  #   { method:, path:, version:, headers: { "Header-Name" => "value" } }
+  #
+  # Header names are normalized to Title-Case (e.g. "content-type" -> "Content-Type").
+  # Folded headers (obs-fold, continuation lines starting with SP/HTAB) are joined
+  # with a single space.
+  def self.parse(input)
+    raise MalformedRequestLineError, "Input must be a String" unless input.is_a?(String)
+
+    lines = input.split(/\r?\n/)
+    raise MalformedRequestLineError, "Empty input" if lines.empty?
+
+    request_line = lines.shift
+    method, path, version = parse_request_line(request_line)
+
+    headers

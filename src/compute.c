@@ -12,7 +12,7 @@ typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
 /* One host-visible storage arena. The caller owns offsets (in 32-bit words)
  * and records its dispatch sequence once, then updates inputs and replays it. */
 struct Compute {
-    int owns_device, profile_mode, recording_mode, wave32;
+    int owns_device, profile_mode, recording_mode, wave32, integrated;
     VkInstance instance;
     VkDevice device;
     VkQueue queue;
@@ -76,7 +76,9 @@ void citron_workspace_masks(Compute *c, uint32_t private_mask, uint32_t shared_m
     c->shared_mask = shared_mask;
 }
 
-static int add_pipeline(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values, int wave32) {
+// wave: 0 lets the driver pick the subgroup size (it may vary per dispatch);
+// 32 or 64 requires that size, which subgroup reductions of that width need.
+static int add_pipeline(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values, int wave) {
     // values: constants 0 and 1 (formats), then optionally 4 (a tuned shape).
     if (c->pipeline_count == sizeof(c->pipelines)/sizeof(c->pipelines[0]) || count > 3) return VK_ERROR_TOO_MANY_OBJECTS;
     VkSpecializationMapEntry entries[5] = {{0,0,4},{1,4,4},{4,8,4}};
@@ -93,12 +95,12 @@ static int add_pipeline(Compute *c, const uint32_t *code, size_t length, uint32_
     VkShaderModule shader;
     VkResult rc = vkCreateShaderModule(c->device, &sm, NULL, &shader);
     if (rc != VK_SUCCESS) return rc;
-    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave = {
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
-        .requiredSubgroupSize = 32};
+        .requiredSubgroupSize = (uint32_t)wave};
     VkComputePipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .layout = c->layout, .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-        .pNext = wave32 && c->wave32 ? &wave : NULL, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main", .pSpecializationInfo = count ? &spec : NULL}};
+        .pNext = wave && c->wave32 ? &required : NULL, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main", .pSpecializationInfo = count ? &spec : NULL}};
     rc = vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &pi, NULL, &c->pipelines[c->pipeline_count]);
     vkDestroyShaderModule(c->device, shader, NULL);
     if (rc == VK_SUCCESS) ++c->pipeline_count;
@@ -110,12 +112,16 @@ int citron_add_variant(Compute *c, const uint32_t *code, size_t length, uint32_t
 }
 
 int citron_add_wave32_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values) {
-    return add_pipeline(c, code, length, count, values, 1);
+    return add_pipeline(c, code, length, count, values, 32);
+}
+
+int citron_add_wave64_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values) {
+    return add_pipeline(c, code, length, count, values, 64);
 }
 
 int citron_add_matrix_kernel(Compute *c, const uint32_t *code, size_t length, int single_wave) {
     uint32_t size = c->wave32 ? 32 : 64;
-    return add_pipeline(c, code, length, single_wave ? 1 : 0, &size, 1);
+    return add_pipeline(c, code, length, single_wave ? 1 : 0, &size, 32);
 }
 
 int citron_add_kernel(Compute *c, const uint32_t *code, size_t length) {
@@ -228,6 +234,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         c->gpu = gpu = parent->gpu;
         c->device = parent->device;
         c->wave32 = parent->wave32;
+        c->integrated = parent->integrated;
         c->queue = parent->queue;
         family = parent->family;
         timestamps = parent->timestamp_ns > 0;
@@ -242,6 +249,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         c->gpu = gpu;
         uint32_t n = 0;
         memcpy(c->name, props.deviceName, sizeof(c->name));
+        c->integrated = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
         if (bytes > props.limits.maxStorageBufferRange) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, NULL);
         VkQueueFamilyProperties *families = calloc(n, sizeof(*families));
@@ -378,6 +386,7 @@ fail:
 uint32_t citron_mapped_bytes(Compute *c) { return c->mapped_bytes; }
 void *citron_mapped(Compute *c) { return c->mapped; }
 const char *citron_device_name(Compute *c) { return c->name; }
+int citron_integrated(Compute *c) { return c->integrated; }
 
 static void barrier(Compute *c, VkPipelineStageFlags dst, VkAccessFlags access) {
     VkMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,

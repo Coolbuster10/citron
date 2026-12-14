@@ -5,6 +5,7 @@ require_relative '../citron'
 require_relative 'chat'
 require_relative 'prompt_cache'
 require_relative 'served_model'
+require_relative 'anthropic'
 
 module Citron
   class Server
@@ -128,6 +129,7 @@ module Citron
       res['Content-Type'] = 'application/json'
       route = req.path
       method = req.request_method
+      anthropic = route.start_with?('/v1/messages')   # Anthropic-shaped errors
       listed = @models.flat_map { |m| m.names.map { |n| model_object(m, n) } }
       result = case route
                when '/health' then return health(res)
@@ -144,17 +146,25 @@ module Citron
                  raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
                  model = resolve(data['model']) or return error(res, 404, 'Unknown model', 'model_not_found')
                  return completion(res, model, data, route == '/v1/chat/completions', req['x-conversation-id'])
+               when '/v1/messages', '/v1/messages/count_tokens'
+                 return error(res, 405, 'Use POST', anthropic: true) unless method == 'POST'
+                 data = JSON.parse(req.body.to_s)
+                 raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
+                 model = resolve(data['model']) or return error(res, 404, "Unknown model #{data['model']}", anthropic: true)
+                 return count_tokens(res, model, data) if route.end_with?('/count_tokens')
+                 return completion(res, model, Anthropic.chat_request(data), true, req['x-conversation-id'],
+                                   anthropic: {omit_thinking: Anthropic.omit_thinking?(data)})
                else return error(res, 404, 'Unknown endpoint')
                end
       return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
       res.body = JSON.generate(result)
     rescue JSON::ParserError
-      error(res, 400, 'Invalid JSON')
+      error(res, 400, 'Invalid JSON', anthropic: anthropic)
     rescue ArgumentError => e
-      error(res, 400, e.message)
+      error(res, 400, e.message, anthropic: anthropic)
     rescue StandardError => e
       warn "citron: #{e.full_message}"
-      error(res, 500, 'Inference failed')
+      error(res, 500, 'Inference failed', anthropic: anthropic)
     end
 
     private
@@ -200,6 +210,30 @@ module Citron
       res.body = JSON.generate(failure ? {status: 'error', error: {message: failure, type: 'unavailable_error', code: 503},
                                           device_losses: losses, model: @resident&.name}
                                         : {status: 'ok', device_losses: losses, model: @resident&.name})
+    end
+
+    # OpenAI's effort names onto Qwen 4's levels (off, low, high, xhigh).
+    EFFORT_ALIASES = {'none' => 'off', 'minimal' => 'off', 'medium' => 'high'}.freeze
+
+    def effort_level(value)
+      raise ArgumentError, "reasoning_effort must be one of #{(Sampling::EFFORTS + EFFORT_ALIASES.keys).join(', ')}" unless value.is_a?(String)
+      EFFORT_ALIASES.fetch(value, value)
+    end
+
+    # One line per request in FastFlowLM's format (what llm watch parses), then the
+    # model, the drafter and the request id.
+    def request_line(id, model, prompt_tokens, stats, draft)
+      line = format('Request done: prompt %d tokens (%d cached) (prefill %.2f s, %.1f tok/s), ' \
+                    'generated %d tokens (decode %.2f s, %.1f tok/s), kv %d/%d, model %s',
+                    prompt_tokens, stats[:cache_n], stats[:prompt_ms]/1000.0, stats[:prompt_per_second],
+                    stats[:predicted_n], stats[:predicted_ms]/1000.0, stats[:predicted_per_second],
+                    [prompt_tokens+stats[:predicted_n], model.capacity].min, model.capacity, model.name)
+      line << if draft.nil? || draft[:proposed].zero?
+                ', draft off'
+              else
+                format(', draft on, accepted %d/%d (%.0f%%)', draft[:accepted], draft[:proposed], 100.0*draft[:accepted]/draft[:proposed])
+              end
+      line << ", id #{id}"
     end
 
     def build_cache(model)
@@ -249,12 +283,17 @@ module Citron
 
     def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
-    def error(res, status, message, code = nil)
+    def error(res, status, message, code = nil, anthropic: false)
       res.status = status
+      if anthropic
+        type = {404 => 'not_found_error', 500 => 'api_error'}.fetch(status, 'invalid_request_error')
+        return res.body = JSON.generate(type: 'error', error: {type: type, message: message})
+      end
       res.body = JSON.generate(error: {message: message, type: status == 500 ? 'server_error' : 'invalid_request_error', code: code})
     end
 
-    def completion(res, model, data, chat, conversation_id)
+    # anthropic: reply options for /v1/messages (data is already a chat request).
+    def completion(res, model, data, chat, conversation_id, anthropic: nil)
       raise ArgumentError, 'only one choice is supported' unless data.fetch('n',1) == 1
       if data['logprobs'] || (data['logit_bias'] && data['logit_bias'] != {}) || data['echo'] || data['suffix']
         raise ArgumentError, 'log probabilities, logit bias, echo and suffix are unsupported'
@@ -277,7 +316,8 @@ module Citron
         raise ArgumentError, 'expected a chat_template_kwargs object' unless kwargs.is_a?(Hash)
         effort = model.reasoning
         effort = kwargs['enable_thinking'] ? 'high' : 'off' if kwargs.key?('enable_thinking')
-        effort = data['reasoning_effort'] if data['reasoning_effort']
+        effort = effort_level(kwargs['reasoning_effort']) if kwargs['reasoning_effort']
+        effort = effort_level(data['reasoning_effort']) if data['reasoning_effort']
       end
       sampling = Sampling.new(reasoning: effort, draft: model.draft, **@sampling_options.merge(options))
       conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), vision: !model.vision.nil?) if chat
@@ -299,7 +339,7 @@ module Citron
       stream_options = data.fetch('stream_options', {})
       raise ArgumentError, 'expected an object for stream_options' unless stream_options.is_a?(Hash)
 
-      base = {id: "#{chat ? 'chatcmpl' : 'cmpl'}-#{SecureRandom.hex(12)}", model: model.name, created: Time.now.to_i,
+      base = {id: "#{anthropic ? 'msg' : chat ? 'chatcmpl' : 'cmpl'}-#{SecureRandom.hex(12)}", model: model.name, created: Time.now.to_i,
               object: chat ? (stream ? 'chat.completion.chunk' : 'chat.completion') : 'text_completion'}
       cache_key = data.fetch('prompt_cache_key',conversation_id)
       raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
@@ -312,17 +352,43 @@ module Citron
           reason, usage = run_completion(model, timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
           @last_used = clock
           stats = timings.to_h
-          warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
-                      base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
-                      stats[:predicted_n], stats[:predicted_per_second])
+          warn request_line(base[:id], model, ids.size, stats, @cache.draft_stats)
           [reason, usage, stats]
         end
       end
-      if stream
+      if anthropic
+        anthropic_response(res, base[:id], model, stream, ids.size, generate, **anthropic)
+      elsif stream
         stream_response(res, base, chat, stream_options['include_usage'], live_timings && timings, generate)
       else
         complete_response(res, base, chat, generate)
       end
+    end
+
+    def anthropic_response(res, id, model, stream, prompt_tokens, generate, omit_thinking: false)
+      return res.body = JSON.generate(Anthropic.message(id, model.name, generate, omit_thinking: omit_thinking)) unless stream
+      res['Content-Type'] = 'text/event-stream'
+      res['Cache-Control'] = 'no-cache'
+      res.chunked = true
+      res.body = proc do |socket|
+        events = Anthropic::Stream.new(socket, id, model.name, prompt_tokens, omit_thinking: omit_thinking)
+        reason, usage, = generate.call { |field, value| events.emit(field, value) }
+        events.finish(reason, usage)
+      rescue Errno::EPIPE, Errno::ECONNRESET, IOError
+        # The client went away; the GPU request has unwound.
+      rescue StandardError => e
+        warn "citron: #{e.full_message}"
+        events&.error('Inference failed')
+      end
+    end
+
+    # /v1/messages/count_tokens: the rendered prompt's length (images encoded).
+    def count_tokens(res, model, data)
+      chat = Anthropic.chat_request(data.merge('max_tokens' => 1))
+      conversation = Chat.new(chat['messages'], chat.fetch('tools', []), chat.fetch('tool_choice', 'auto'), vision: !model.vision.nil?)
+      text = conversation.prompt(Sampling.new(reasoning: model.reasoning))
+      ids = conversation.images.empty? ? Vocab.tokens(model.vocab, text) : model.vision.tokens(text, conversation.images)
+      res.body = JSON.generate(input_tokens: ids.size)
     end
 
     def stream_response(res, base, chat, include_usage, live_timings, generate)

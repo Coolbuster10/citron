@@ -1,8 +1,10 @@
 # Benchmarks on the Radeon 880M (Vivobook S14)
 
 Ryzen AI 9 365, Radeon 880M (gfx1150, 12 CUs), 30.5 GiB LPDDR5X-7500, kernel 7.3, Mesa RADV.
-**Power profile: "balanced"** for every run in this file (`/sys/firmware/acpi/platform_profile`,
-checked before each session); compare only numbers taken in the same profile. Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, drafter `DFlash2-Q8_0`.
+**Power profile: "balanced"** for every run in this file (`/sys/firmware/acpi/platform_profile`).
+Since 2026-12-14 `bin/citron-bench` and `diagnostics/sweep-tuning` write the profile as the first line of
+each run and refuse to run in any other profile (`lib/citron/power_profile.rb`); `diagnostics/check-880m`
+(outputs only) states it without requiring it. Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, drafter `DFlash2-Q8_0`.
 Outputs are in `build/iterate/<label>.txt` (not committed). Run-to-run noise is a few percent.
 
 Common setup (fish):
@@ -235,3 +237,18 @@ Final check (labels `goal3-*`, commit `37cda74`), outputs identical to the basel
 | dflash | 54.13 tok/s | 53.01 tok/s |
 | code decode | 30.73 tok/s | 30.56 tok/s |
 | rfc prefill, no cap | 257.0 tok/s (cap 256) | 339.7 tok/s (GPU-bound 483) |
+
+## 2026-12-14 — final check before publishing
+
+Power profile: balanced (recorded by `bin/citron-bench`). 880M default: decode 64 lanes (wave64 required),
+delta_tokens 256; verification 32 lanes (`verify_lanes=64` made DFlash2 output vary, see NOTES-880M.md).
+
+| Test | Result | Output |
+|---|---|---|
+| ord decode | 31.13 tok/s | same as test/reference-880m/base/ord.txt |
+| dflash | 58.73 tok/s, 40 rounds, 141/203 accepted | same as base/dflash.txt (re-saved) |
+| code decode | 30.71 tok/s | same as base/code.txt |
+| rfc prefill, no cap | 326.9 tok/s | same as base/rfc.txt |
+
+`diagnostics/check-880m`: base (default and exact), Swift and SC117 all match; DFlash2 references
+re-saved for all three models and reproduced twice each.

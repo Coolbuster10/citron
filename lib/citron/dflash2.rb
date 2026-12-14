@@ -125,7 +125,9 @@ module Citron
       end
     end
 
-    def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive, governor: nil)
+    # stats: an optional {proposed:, accepted:} hash counted up as rounds finish,
+    # so it holds even when the caller stops the generation early.
+    def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive, governor: nil, stats: nil)
       rounds = emitted = proposed = accepted = 0
       elapsed = Hash.new(0.0)
       emit = lambda do |id|
@@ -165,6 +167,10 @@ module Citron
         rounds += 1
         accepted += good
         proposed += proposals.size
+        if stats
+          stats[:accepted] += good
+          stats[:proposed] += proposals.size
+        end
         proposals.first(good).each { |id,_| live=emit.call(id); break unless live }
         anchor = next_id
         live=emit.call(anchor) if live

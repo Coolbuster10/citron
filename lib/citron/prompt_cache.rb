@@ -7,7 +7,8 @@ module Citron
     SPACING = 8192
     MAX_CHECKPOINTS = 32
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
-    attr_reader :cached_tokens, :device_losses, :gpu_error
+    # draft_stats: the last generation's DFlash2 proposals ({proposed:, accepted:}), or nil.
+    attr_reader :cached_tokens, :device_losses, :gpu_error, :draft_stats
 
     # images: a Vision::Encoder whose rows the prompt ids may contain (negative ids).
     # governor and pacer may be shared with earlier caches (per model, per server).
@@ -76,6 +77,7 @@ module Citron
       sampling = sampling.for_generation(@vocab, ids)
       bind(sampling,ids.size-1)
       @gpu_error = nil
+      @draft_stats = nil
       if @images
         @target.images = @images
         @target.rope_positions = @images.rope_positions(ids)
@@ -127,7 +129,8 @@ module Citron
         # Greedy decoding always drafts; sampled decoding drafts only while it pays.
         DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
                        Random.new(seed ^ 0x85ebca6b),(ENV['CITRON_DFLASH2_CONFIDENCE'] || 0.35).to_f,adaptive,
-                       governor: sampling.greedy_throughout? ? nil : @governor,&emit)  # APU port: tunable confidence
+                       governor: sampling.greedy_throughout? ? nil : @governor,
+                       stats: (@draft_stats = {proposed: 0, accepted: 0}),&emit)  # APU port: tunable confidence
       else
         limit.times do |i|
           break if Vocab.eog?(@vocab,token)

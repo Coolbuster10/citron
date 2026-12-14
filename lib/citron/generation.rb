@@ -104,13 +104,18 @@ module Citron
         pos = generated = 0
         full_times = Hash.new(0.0) if ENV['CITRON_PROFILE_PROMPT'] == 'full'
         schedules = [[batch,1]] + graphs.first.tail_modes
+        # Integrated GPUs pace prompt batches and submit one job per layer group;
+        # discrete GPUs keep upstream's widths and single submissions (untested here).
+        integrated = Compute.integrated?(chain.first)
+        schedules.reject! { |_,mode| Qwen4PromptGraph::LADDER_MODES.value?(mode) } unless integrated
         pacer = PrefillPacer.new
         widths = Hash.new(0)
         prompt_start = clock
         prefill_seconds = prompt_eval_seconds = nil
         # The last prompt token goes through the decode step below.
         share = PrefillPacer.share(graphs[0...-1])
-        while (width, mode = pacer.choose(schedules, ids.size-pos-1, share))
+        while (width, mode = integrated ? pacer.choose(schedules, ids.size-pos-1, share)
+                                        : schedules.select { |w,_| w <= ids.size-pos-1 }.max_by(&:first))
           embedding.write_inputs(active,ids.slice(pos,width))
           upcoming = ids.slice(pos+width,width)
           embedding.prefetch(upcoming) if upcoming && upcoming.size > 1
@@ -121,7 +126,7 @@ module Citron
             g.write_rope(arena,rope)
           end
           started = clock
-          Compute.check(Compute.run_chain(chain,active.size-1,mode,true))
+          Compute.check(Compute.run_chain(chain,active.size-1,mode,integrated))
           pacer.record(width, clock-started)
           widths[width] += 1
           if mode == 1 && ENV['CITRON_PROFILE_PROMPT']

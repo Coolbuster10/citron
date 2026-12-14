@@ -5,6 +5,7 @@ typedef struct Compute Compute;
 void citron_free(Compute *c);
 void citron_workspace_masks(Compute *c, uint32_t private_mask, uint32_t shared_mask);
 int citron_add_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values);
+int citron_add_wave64_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values);
 int citron_add_wave32_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values);
 int citron_add_matrix_kernel(Compute *c, const uint32_t *code, size_t length, int single_wave);
 int citron_add_kernel(Compute *c, const uint32_t *code, size_t length);
@@ -12,6 +13,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
 uint32_t citron_mapped_bytes(Compute *c);
 void *citron_mapped(Compute *c);
 const char *citron_device_name(Compute *c);
+int citron_integrated(Compute *c);
 void citron_dispatch(Compute *c, const uint32_t params[4], uint32_t groups);
 void citron_record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth);
 void citron_record_grid_unjoined(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth);

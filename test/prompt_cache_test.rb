@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require_relative 'stub'
 require_relative '../lib/citron/prompt_cache'
 
 class PromptCacheTest < Minitest::Test

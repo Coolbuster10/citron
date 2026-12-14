@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require_relative 'stub'
 require 'stringio'
 require 'tmpdir'
 require_relative '../lib/citron/server'
@@ -35,10 +36,12 @@ class ServerTest < Minitest::Test
     @server.instance_variable_set(:@slot, Mutex.new)
     @cache = Struct.new(:cached_tokens).new(0)
     @cache.define_singleton_method(:generate) { }
+    @cache.define_singleton_method(:draft_stats) { nil }
     @server.instance_variable_set(:@cache, @cache)
   end
 
-  def request(data, path = '/v1/chat/completions', pieces: [])
+  # emitted: the generated token ids (indices into pieces; default each piece once).
+  def request(data, path = '/v1/chat/completions', pieces: [], emitted: nil)
     res = Response.new(200)
     req = Request.new(path, 'POST', JSON.generate(data))
     Citron::Vocab.stub(:tokens,[11,12]) do
@@ -47,7 +50,7 @@ class ServerTest < Minitest::Test
           yield sampling, seed, limit if block_given?
           timings.start_prompt(ids.size - @cache.cached_tokens - (limit.zero? ? 1 : 0), @cache.cached_tokens)
           timings.finish_prompt
-          pieces.each_index(&emit) unless limit.zero?
+          (emitted || pieces.each_index.to_a).each(&emit) unless limit.zero?
         end
         @cache.stub(:generate, generate) do
           @server.handle(req,res)
@@ -129,7 +132,7 @@ class ServerTest < Minitest::Test
       assert_in_delta 2_000.0 / final['predicted_ms'], final['predicted_per_second']
       assert_in_delta 1_000.0 / final['prompt_ms'], final['prompt_per_second']
     end
-    assert_match(/prefill 1 tokens .*1 cached; decode 3 tokens/, log)
+    assert_match(/Request done: prompt 2 tokens \(1 cached\) \(prefill [\d.]+ s, [\d.]+ tok\/s\), generated 3 tokens \(decode [\d.]+ s, [\d.]+ tok\/s\), kv 5\/128, model test-model, draft off/, log)
   end
 
   def test_prompt_and_function_call
@@ -200,6 +203,7 @@ class ServerTest < Minitest::Test
       cache.define_singleton_method(:prepare) { |*| events << [:load, governor] }
       cache.define_singleton_method(:close) { events << :close }
       cache.define_singleton_method(:gpu_error) { nil }
+      cache.define_singleton_method(:draft_stats) { nil }
       cache.define_singleton_method(:device_losses) { 0 }
       cache.define_singleton_method(:generate) { |_ids, _limit, timings:, **| timings.start_prompt(1,0); timings.finish_prompt }
       cache
@@ -238,6 +242,92 @@ class ServerTest < Minitest::Test
         assert_raises(ArgumentError) { Citron::ServedModel.config(file) }
       end
     end
+  end
+
+  # OpenCode and Pi send several tool calls in one turn, with long arguments.
+  def test_streams_parallel_tool_calls_with_long_arguments
+    @model.tool_start, @model.tool_end = 0, 2
+    long = 'x' * 20_000
+    pieces = ['', "<function=read>\n<parameter=path>\na.rb\n</parameter>\n</function>", '',
+              "<function=write>\n<parameter=path>\nb.rb\n</parameter>\n<parameter=content>\n#{long}\n</parameter>\n</function>"]
+    tools = %w[read write].map { |n| {type:'function',function:{name:n,parameters:{properties:{path:{type:'string'},content:{type:'string'}}}}} }
+    status, body = request({messages:[{role:'user',content:'Edit.'}], stream:true, tools:tools}, pieces:pieces, emitted:[0,1,2,0,3,2])
+    assert_equal 200,status
+    calls = body.scan(/^data: (\{.*\})$/).flatten.map { |l| JSON.parse(l) }.flat_map { |e| e.dig('choices',0,'delta','tool_calls') || [] }
+    assert_equal [0,1], calls.map { |c| c['index'] }
+    assert_equal %w[read write], calls.map { |c| c.dig('function','name') }
+    assert_equal({'path'=>'b.rb','content'=>long}, JSON.parse(calls[1].dig('function','arguments')))
+    assert_equal 2, calls.map { |c| c['id'] }.uniq.size
+  end
+
+  def test_reasoning_effort_from_request_or_template_kwargs
+    efforts = []
+    [[{reasoning_effort:'low'}, 'low'], [{chat_template_kwargs:{reasoning_effort:'xhigh'}}, 'xhigh'],
+     [{reasoning_effort:'minimal'}, 'off'], [{reasoning_effort:'medium', chat_template_kwargs:{reasoning_effort:'low'}}, 'high'],
+     [{chat_template_kwargs:{enable_thinking:false}}, 'off']].each do |params, expected|
+      request({messages:[{role:'user',content:'Hi'}]}.merge(params)) { |sampling,_,_| efforts << [sampling.instance_variable_get(:@reasoning), expected] }
+    end
+    efforts.each { |got, expected| assert_equal expected, got }
+    assert_equal 400, request({messages:[{role:'user',content:'Hi'}], reasoning_effort:'extreme'})[0]
+  end
+
+  # llm watch parses this line with FastFlowLM's pattern (FLM_RE in ~/.local/bin/llm).
+  def test_request_line_matches_the_fastflowlm_format
+    flm = /Request done: prompt (\d+) tokens(?: \((\d+) cached\))? \(prefill ([\d.]+) s(?:, ([\d.]+) tok\/s)?\), generated (\d+) tokens \(decode ([\d.]+) s(?:, ([\d.]+) tok\/s)?\)(?:, kv (\d+)\/(\d+))?/
+    stats = {cache_n: 2540, prompt_ms: 1234.0, prompt_per_second: 277.9, predicted_n: 64, predicted_ms: 2100.0, predicted_per_second: 30.0}
+    line = @server.send(:request_line, 'chatcmpl-1', @model, 2600, stats, {proposed: 237, accepted: 144})
+    assert_equal %w[2600 2540 1.23 277.9 64 2.10 30.0 128 128], flm.match(line).captures
+    assert_match(/, model test-model, draft on, accepted 144\/237 \(61%\), id chatcmpl-1\z/, line)
+    assert_match(/draft off/, @server.send(:request_line, 'x', @model, 10, stats, nil))
+  end
+
+  def test_anthropic_request_becomes_a_chat_request
+    data = {'max_tokens' => 64, 'system' => [{'type' => 'text', 'text' => 'x-anthropic-billing-header: cch=1234;'},
+                                             {'type' => 'text', 'text' => 'Be brief.', 'cache_control' => {}}],
+            'thinking' => {'type' => 'enabled', 'budget_tokens' => 1024},
+            'tools' => [{'name' => 'read', 'description' => 'Read', 'input_schema' => {'type' => 'object', 'properties' => {'path' => {'type' => 'string'}}}}],
+            'messages' => [
+              {'role' => 'user', 'content' => [{'type' => 'image', 'source' => {'type' => 'base64', 'media_type' => 'image/png', 'data' => 'AAAA'}},
+                                               {'type' => 'text', 'text' => 'Look.'}]},
+              {'role' => 'assistant', 'content' => [{'type' => 'thinking', 'thinking' => 'hm', 'signature' => 'x'},
+                                                    {'type' => 'tool_use', 'id' => 'toolu_1', 'name' => 'read', 'input' => {'path' => 'a'}}]},
+              {'role' => 'user', 'content' => [{'type' => 'tool_result', 'tool_use_id' => 'toolu_1', 'content' => [{'type' => 'text', 'text' => 'data'}]},
+                                               {'type' => 'text', 'text' => 'And now?'}]}]}
+    chat = Citron::Anthropic.chat_request(data)
+    roles = chat['messages'].map { |m| m['role'] }
+    assert_equal %w[system user assistant tool user], roles
+    assert_equal 'Be brief.', chat['messages'][0]['content']
+    assert_equal 'data:image/png;base64,AAAA', chat['messages'][1]['content'][0].dig('image_url','url')
+    assert_equal [{'id'=>'toolu_1','type'=>'function','function'=>{'name'=>'read','arguments'=>'{"path":"a"}'}}], chat['messages'][2]['tool_calls']
+    assert_equal 'hm', chat['messages'][2]['reasoning_content']
+    assert_equal ['toolu_1', 'data'], chat['messages'][3].values_at('tool_call_id','content')
+    assert_equal ['low', 'read'], [chat['reasoning_effort'], chat['tools'][0].dig('function','name')]
+    assert_raises(ArgumentError) { Citron::Anthropic.chat_request(data.merge('max_tokens' => nil)) }
+  end
+
+  def test_anthropic_messages_reply_and_stream
+    @model.tool_start, @model.tool_end = 0, 2
+    pieces = ['', "<function=read>\n<parameter=path>\na.rb\n</parameter>\n</function>", '', 'Done.']
+    tools = [{name: 'read', input_schema: {type: 'object', properties: {path: {type: 'string'}}}}]
+    data = {model: 'test-model', max_tokens: 50, thinking: {type: 'disabled'}, tools: tools, messages: [{role: 'user', content: 'Read a.rb'}]}
+    status, body = request(data, '/v1/messages', pieces: pieces, emitted: [3])
+    reply = JSON.parse(body)
+    assert_equal [200, 'message', 'end_turn', [{'type'=>'text','text'=>'Done.'}]], [status, reply['type'], reply['stop_reason'], reply['content']]
+    assert_equal 2, reply.dig('usage','input_tokens')
+    status, body = request(data.merge(stream: true), '/v1/messages', pieces: pieces, emitted: [0,1,2])
+    events = body.scan(/^event: (\w+)\ndata: (\{.*\})$/).map { |type, json| [type, JSON.parse(json)] }
+    assert_equal %w[message_start content_block_start content_block_delta content_block_stop message_delta message_stop], events.map(&:first)
+    block = events[1][1]['content_block']
+    assert_equal ['tool_use', 'read'], block.values_at('type', 'name')
+    assert_equal({'path' => 'a.rb'}, JSON.parse(events[2][1].dig('delta','partial_json')))
+    assert_equal 'tool_use', events[4][1].dig('delta','stop_reason')
+    # Omitted thinking comes back through the signature, restoring the exact turn.
+    sig = Citron::Anthropic.signature('Let me check.')
+    turn = Citron::Anthropic.assistant_message([{'type' => 'thinking', 'thinking' => '', 'signature' => sig}])
+    assert_equal 'Let me check.', turn['reasoning_content']
+    assert_equal 'kept', Citron::Anthropic.assistant_message([{'type' => 'thinking', 'thinking' => 'kept', 'signature' => 'other'}])['reasoning_content']
+    status, body = request({model: 'test-model', messages: []}, '/v1/messages')
+    assert_equal [400, 'error', 'invalid_request_error'], [status, JSON.parse(body)['type'], JSON.parse(body).dig('error','type')]
   end
 
   def test_rejects_bad_requests_before_streaming

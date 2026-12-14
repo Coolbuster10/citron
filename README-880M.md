@@ -1,0 +1,173 @@
+# Citron on Ryzen AI 300 integrated GPUs
+
+This branch runs [Citron](https://github.com/kazuho/citron) (Kazuho Oku's Ruby + Vulkan inference engine
+for Qwen4-35B-A3B) on the Radeon 880M/890M integrated GPUs of AMD Ryzen AI 300 laptops. All credit for the
+engine, its kernels and DFlash2 goes to the upstream project; this branch adds what a 12-CU iGPU sharing
+LPDDR5X with the CPU needs, plus a few server features.
+
+Tested on one machine: an ASUS Vivobook S14 (Ryzen AI 9 365, Radeon 880M, 32 GB LPDDR5X-7500), Linux 7.3,
+Mesa RADV. **Discrete GPUs, including the RX 7900 XTX that upstream targets, are untested on this
+branch**: their GPU-specific behaviour is meant to stay upstream's (see "What changes on which GPU").
+
+## What this branch adds
+
+- **Runs on the iGPU**: `CITRON_ANY_GPU=1` accepts any AMD GPU; large buffers come from GTT memory
+  (the BIOS carve-out is tiny).
+- **No GPU timeouts**: amdgpu resets a ring after 2 s per job. Prompt batches are submitted as one job
+  per layer group, and a prefill pacer times every batch and picks the widest batch whose slowest job
+  should stay under 1 s. Long prompts prefill without any batch cap.
+- **Survives a lost GPU**: on `VK_ERROR_DEVICE_LOST` the server rebuilds its Vulkan state and retries the
+  request (once, if nothing was sent yet); `/health` reports device losses and a failed rebuild (503).
+- **DFlash2 governor**: with sampling, drafting is often slower than plain decode. The server measures
+  both per 64 decoded tokens and uses the faster, re-probing now and then; greedy requests always draft.
+- **Images** (`--mmproj`): OpenAI `image_url` parts (data and http(s) URLs) through llama.cpp's mtmd
+  vision encoder on the CPU, with Qwen 4's multi-section RoPE positions.
+- **Several models in one server** (`--config`), one resident at a time, swapped on request.
+- **Prefill speed on the iGPU**: n-gram rows are prefetched while the GPU works; long DeltaNet scans
+  are split; the decode matrix-vector kernel uses 64 lanes per row.
+- **APIs**: a per-request log line, reasoning effort per request, streaming tool calls, and the
+  Anthropic Messages API (`/v1/messages`), usable by Claude Code.
+
+## Build
+
+You need Ruby (3.4 tested), CMake, a C/C++ compiler, `glslc`, the Vulkan headers and Mesa RADV.
+
+```sh
+git submodule update --init
+rake
+```
+
+## Models
+
+The Qwen4-35B-A3B GSQ-RCO-IQ3_XXS GGUF and its n-gram table, from
+[ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF):
+the `-00001-of-00002` model file, the `-00002-of-00002` n-gram table (or a table from `ngram/`), and for
+images `mmproj-Qwen4-35B-A3B-BF16.gguf`. For speculative decoding, a DFlash2 Q8 drafter.
+
+## Run
+
+One model (as upstream, plus `--mmproj`):
+
+```sh
+CITRON_ANY_GPU=1 bin/citron --listen 127.0.0.1:8080 \
+  --model /path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --context-size 32768 \
+  --draft /path/to/Qwen4-35B-A3B-DFlash2-Q8_0.gguf --mmproj /path/to/mmproj-Qwen4-35B-A3B-BF16.gguf \
+  --cache-ram 2048 --cache-sessions 2
+```
+
+Several models: `bin/citron --listen 127.0.0.1:8080 --config models.json [--cache-ram ...]`. The
+weights load on the first request (about 10–20 s); with 32K context the GPU holds about 16 GiB.
+
+### Config file
+
+```json
+{
+  "models_dir": "/path/to/models",
+  "idle_unload_minutes": 0,
+  "models": [
+    {"name": "qwen4", "aliases": ["qwen4-base"],
+     "model": "Qwen4-GSQ/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+     "draft": "DFlash/Qwen4-35B-A3B-DFlash2-Q8_0.gguf",
+     "mmproj": "Qwen4-GSQ/mmproj-Qwen4-35B-A3B-BF16.gguf",
+     "reasoning": "high", "context_size": 32768},
+    {"name": "qwen4-variant", "model": "Variant/Variant-IQ3_XXS-00001-of-00002.gguf",
+     "ngram": "Qwen4-GSQ/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"}
+  ]
+}
+```
+
+- `name` and `model` are required; `aliases` are extra names; `ngram` defaults to the model's
+  `-00002-of-00002` file; `draft` and `mmproj` are optional; `reasoning` is off, low, high or xhigh
+  (default high); `context_size` defaults to 32768.
+- Relative paths resolve against `models_dir` (itself relative to the file). Unknown keys, duplicate
+  names and missing files are rejected at startup.
+- A request naming another model waits for the current request, unloads that model and loads the
+  new one (about 10–18 s, logged). Unknown names get 404; no name means the resident model.
+  `idle_unload_minutes` > 0 unloads the model after that long without requests.
+- `examples/models.json` is a template.
+
+## Images
+
+With `--mmproj` (or `mmproj` in the config), chat messages may contain OpenAI `image_url` parts with
+data URLs or http(s) URLs (up to 20 MB, 15 s; like llama-server, URLs that resolve to loopback, private,
+link-local, carrier-grade NAT or unique-local addresses are refused). The encoder runs on the CPU
+(about 1.3 s for a 640×488 image), loads on the first image and adds about 0.9 GB of process memory and
+no GPU memory. `/props` and `/v1/models` report vision support.
+
+## APIs
+
+- OpenAI chat and text completions (`/v1/chat/completions`, `/v1/completions`) with tools and streaming,
+  as upstream. Reasoning effort: the request's `reasoning_effort`, then
+  `chat_template_kwargs.reasoning_effort`, then `chat_template_kwargs.enable_thinking`, then the model's
+  default; `none`/`minimal` mean off and `medium` means high.
+- **Anthropic Messages** (`/v1/messages`, `/v1/messages/count_tokens`): system prompts, text and image
+  blocks, tool_use/tool_result, thinking blocks from the reasoning, streaming events. With Claude Code:
+
+  ```sh
+  ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=local \
+  ANTHROPIC_MODEL=qwen4 ANTHROPIC_SMALL_FAST_MODEL=qwen4 claude
+  ```
+
+  Give that model a 64K context (Claude Code's own prompt is about 17.5K tokens). Turns after the first
+  reuse the whole conversation from the prompt cache. `tool_choice` any/tool behave like auto.
+- One log line per request, in FastFlowLM's format:
+  `Request done: prompt N tokens (X cached) (prefill S s, T tok/s), generated G tokens (decode S s, T tok/s),
+  kv U/M, model NAME, draft on, accepted A/P (Q%), id ID`.
+
+## Environment variables
+
+| Variable | Effect |
+|---|---|
+| `CITRON_ANY_GPU=1` | Accept any AMD GPU, not only the RX 7900 XTX |
+| `CITRON_MODEL_ID` | Model name served by a single `--model` server |
+| `CITRON_STRICT_MODEL=1` | Single-model server: 404 for other model names |
+| `CITRON_DFLASH2_CONFIDENCE` | Server draft confidence cutoff (default 0.35) |
+| `CITRON_MAX_PREFILL_BATCH` | Optional cap on the prompt batch (smaller prompt workspace) |
+| `CITRON_TUNE` | GPU kernel shapes, e.g. `exact` (upstream shapes and output) or `matvec_lanes=32,...` |
+| `CITRON_DEBUG_LOSE_DEVICE` | Recovery tests: `N` simulates a lost device at prompt batch N; `real` causes one |
+| `CITRON_PROFILE_PROMPT_MODE` | Time one prompt schedule (e.g. 28 for 2048-token pacer batches) |
+| `CITRON_PROFILE_DRAFT_ROUND` | With `CITRON_PROFILE_DRAFT=1`, time draft round N |
+
+## What changes on which GPU
+
+- **All GPUs**: device-loss recovery, the server features, n-gram prefetch, and the extra prompt
+  schedules recorded in each graph (unused on discrete GPUs).
+- **Integrated GPUs** (Vulkan device type): per-layer-group prompt jobs and the prefill pacer.
+- **Radeon 880M/890M** (`lib/citron/tuning.rb`): 64 lanes per row in the decode matrix-vector kernel
+  (wave64) and 256-token DeltaNet prefill scans. The 64-lane kernel changes the summation order, so
+  temperature-0 text differs from upstream at near-ties; `CITRON_TUNE=exact` restores upstream output
+  bit for bit. (64 lanes in DFlash2 verification, `verify_lanes=64`, is faster but not deterministic:
+  do not use it.)
+
+## Checks and tuning
+
+- `rake test` runs the unit tests (minitest 5 or 6).
+- `diagnostics/check-880m --models-dir DIR --rfc rfc9113.txt [--model base|swift|sc117] [--exact]`
+  compares temperature-0 outputs (summary, DFlash2, code, 49K-token RFC prompt) with
+  `test/reference-880m/`; `--save` records new references after an intended change.
+- `diagnostics/sweep-tuning --model M --expect build/iterate/...` re-measures the GPU-specific kernel
+  shapes (`--draft` for verification, `--prefill PROMPT` for DeltaNet scans), e.g. after driver or kernel
+  updates. `bin/citron-bench` and `sweep-tuning` refuse to run unless the platform power profile is
+  `balanced`, and record it.
+
+## Benchmarks
+
+Radeon 880M, balanced power profile, Qwen4-35B-A3B GSQ-RCO-IQ3_XXS, temperature 0 unless noted.
+Details and methods in [BENCHMARKS-880M.md](BENCHMARKS-880M.md), design notes in
+[NOTES-880M.md](NOTES-880M.md).
+
+| Test | APU port before this work | This branch |
+|---|---:|---:|
+| Decode, summary prompt (256 tokens) | 31.2 tok/s | 31.1 tok/s |
+| DFlash2 decode, summary prompt | 54.1 tok/s | 58.7 tok/s |
+| Prefill, 49K-token RFC prompt, no batch cap | GPU reset (257 tok/s with a 256 cap) | 327 tok/s wall, 483 tok/s GPU-bound |
+| Server, prose at temperature 1.0, drafter loaded | 21.7 tok/s | 29.3 tok/s (30.0 without drafter) |
+| Image encode, 640×488 (CPU) | — | 1.3 s |
+| Model swap in one server | — | 10–18 s |
+| Claude Code, prefill of later turns | — | under 1 s (whole conversation cached) |
+
+Decode is close to the memory bandwidth (dense weights at ~79 of ~90 GB/s); wall-clock prefill varies
+±10–15% between runs with the n-gram table on a slow filesystem.
+
+For comparison, llama.cpp (Vulkan, UD-IQ4_XS) on the same laptop: about 25 tok/s decode, 440 tok/s
+prefill at pp4096.

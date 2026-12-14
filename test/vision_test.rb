@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require_relative 'stub'
 require_relative '../lib/citron/vision'
 
 class VisionTest < Minitest::Test

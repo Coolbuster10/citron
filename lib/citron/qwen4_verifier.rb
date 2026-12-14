@@ -267,6 +267,9 @@ module Citron
       @active, @embedding, @capacity, @candidates, @device = active, embedding, capacity, candidates, device
       @batch = batch
       @chain = active.map { |_,ctx,_| ctx }
+      # Integrated GPUs pace prompt batches and submit one job per layer group;
+      # discrete GPUs keep upstream's widths and single submissions (untested here).
+      @integrated = Compute.integrated?(@chain.first)
       @tokens = [] if track
       @initial_history = embedding.checkpoint if track
       @position = 0
@@ -322,9 +325,14 @@ module Citron
       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
       offset = 0
       schedules = [[@batch,1]] + @active.first.first.tail_modes + [[1,0]]
+      schedules.reject! { |_,mode| Qwen4PromptGraph::LADDER_MODES.value?(mode) } unless @integrated
       @share ||= PrefillPacer.share(@active[0...-1].map(&:first))
       while offset < ids.size
-        width, mode = pacer.choose(schedules,ids.size-offset,@share)
+        width, mode = if @integrated
+                        pacer.choose(schedules,ids.size-offset,@share)
+                      else
+                        schedules.select { |w,_| w <= ids.size-offset }.max_by(&:first)
+                      end
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         forward(ids.slice(offset,width),mode,false,upcoming:ids.slice(offset+width,width))
         pacer.record(width,Process.clock_gettime(Process::CLOCK_MONOTONIC)-started)
@@ -430,7 +438,7 @@ module Citron
         end
       end
       # Without the head this is a prompt batch: submit one GPU job per layer group.
-      Compute.check(Compute.run_target(@chain,@active.size,head ? 1 : 0,mode,@deferred_restore || -1,checkpoint ? 1 : 0,!head))
+      Compute.check(Compute.run_target(@chain,@active.size,head ? 1 : 0,mode,@deferred_restore || -1,checkpoint ? 1 : 0,!head && @integrated))
       @deferred_restore = nil
     end
 

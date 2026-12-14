@@ -16,6 +16,7 @@
 # Stop the server first: only one model fits.
 require 'optparse'
 require 'open3'
+require_relative '../lib/citron/power_profile'
 
 root = File.expand_path('..', __dir__)
 options = {prompt: File.join(root, 'examples/summary-prompt.txt'), limit: 256}
@@ -35,6 +36,7 @@ grid = if !ARGV.empty? then ARGV
        else ['default'] + [64, 32].product([8, 16, 32, 64]).filter_map { |wave, lanes| "matvec_wave=#{wave},matvec_lanes=#{lanes}" unless lanes > wave }
        end
 
+puts Citron::PowerProfile.check!
 reference = options[:expect] && File.binread(options[:expect])
 puts format('%-52s %9s %12s  %s', 'setting', 'tok/s', options[:prefill] ? 'prefill' : options[:draft] ? 'verify' : 'projection', 'output')
 grid.uniq.each do |setting|

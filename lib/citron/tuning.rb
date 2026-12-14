@@ -16,9 +16,10 @@ module Citron
     # Measured with diagnostics/sweep-tuning (see BENCHMARKS-880M.md).
     DEVICES = {
       # DeltaNet scans in 256-token dispatches: 2048-token prefill batches 5015 -> 4242 ms
-      # (bit-identical). 64 lanes per row: +2.3% decode, +3.6% DFlash2, but a different
-      # summation order, so temperature-0 output differs from upstream (NOTES-880M.md).
-      /Radeon (880M|890M)/ => {delta_tokens: 256, matvec_wave: 64, matvec_lanes: 64, verify_lanes: 64}
+      # (bit-identical). 64 lanes per decode row: +2.3% decode, but a different summation
+      # order, so temperature-0 output differs from upstream (NOTES-880M.md).
+      # verify_lanes=64 is left out: it made DFlash2 output vary between runs.
+      /Radeon (880M|890M)/ => {delta_tokens: 256, matvec_wave: 64, matvec_lanes: 64}
     }.freeze
 
     def self.for(device)

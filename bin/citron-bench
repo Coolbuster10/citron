@@ -10,6 +10,9 @@ if ARGV == %w[memory --cu-split]
   abort 'Build the HIP diagnostic with rake hip' unless File.executable?(exe)
   exec({'HIP_VISIBLE_DEVICES'=>'0'},exe)
 end
+require_relative '../lib/citron/power_profile'
+profile_line = Citron::PowerProfile.check!
+warn profile_line
 if ARGV.first == 'memory'
   exec(File.expand_path('../diagnostics/bench-read-bandwidth', __dir__),'--sweep',*ARGV.drop(1))
 end
@@ -316,16 +319,17 @@ if options[:expect] && [base+'.txt',base+'.log'].any? { |f| File.exist?(f) && Fi
   abort 'Choose a different label to preserve the expected output file'
 end
 puts "Writing #{base}.txt and #{base}.log"
+File.write(base+'.log', profile_line+"\n")   # the first line of every recorded log
 if mode == 'llama-dflash'
   File.open(base+'.txt','w') do |out|
-    File.open(base+'.log','w') { |log| llama_dflash(env,args,request,out,log) }
+    File.open(base+'.log','a') { |log| llama_dflash(env,args,request,out,log) }
   end
 elsif %w[strata-target strata-dflash].include?(mode)
   File.open(base+'.txt','wb') do |out|
-    File.open(base+'.log','w') { |log| strata_generate(env,args,options[:model],prompt,out,log) }
+    File.open(base+'.log','a') { |log| strata_generate(env,args,options[:model],prompt,out,log) }
   end
 else
-  abort "Benchmark failed. See #{base}.log" unless system(env,*args,**spawn_options,out:base+'.txt',err:base+'.log')
+  abort "Benchmark failed. See #{base}.log" unless system(env,*args,**spawn_options,out:base+'.txt',err:[base+'.log','a'])
 end
 if options[:expect]
   abort "Output differs from #{options[:expect]}" unless FileUtils.compare_file(base+'.txt',options[:expect])

@@ -147,6 +147,10 @@ static VALUE r_workspace_masks(VALUE self, VALUE ctx, VALUE private_mask, VALUE 
     return Qnil;
 }
 
+static VALUE r_integrated(VALUE self, VALUE ctx) {
+    return citron_integrated(gpu(ctx)) ? Qtrue : Qfalse;
+}
+
 static VALUE r_device_name(VALUE self, VALUE ctx) {
     return rb_str_new_cstr(citron_device_name(gpu(ctx)));
 }
@@ -226,6 +230,14 @@ static VALUE r_add_wave32_variant(VALUE self, VALUE ctx, VALUE shader, VALUE len
         NUM2UINT(count) ? citron_buffer_input(values, sizeof(uint32_t) * NUM2UINT(count)) : NULL));
 }
 
+static VALUE r_add_wave64_variant(VALUE self, VALUE ctx, VALUE shader, VALUE length, VALUE count, VALUE values) {
+    return INT2NUM(citron_add_wave64_variant(gpu(ctx),
+        citron_buffer_input(shader, NUM2SIZET(length)),
+        NUM2SIZET(length),
+        NUM2UINT(count),
+        NUM2UINT(count) ? citron_buffer_input(values, sizeof(uint32_t) * NUM2UINT(count)) : NULL));
+}
+
 static VALUE r_dispatch(VALUE self, VALUE ctx, VALUE params, VALUE groups) {
     citron_dispatch(gpu(ctx), citron_buffer_input(params, 16), NUM2UINT(groups));
     return Qnil;
@@ -298,6 +310,7 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "run_target", run_target, -1);
     rb_define_singleton_method(mod, "workspace_masks", r_workspace_masks, 3);
     rb_define_singleton_method(mod, "device_name", r_device_name, 1);
+    rb_define_singleton_method(mod, "integrated?", r_integrated, 1);
     rb_define_singleton_method(mod, "host_table_offset", r_host_table_offset, 1);
     rb_define_singleton_method(mod, "upload_region", r_upload_region, 3);
     rb_define_singleton_method(mod, "upload", r_upload, 1);
@@ -314,6 +327,7 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "add_matrix_kernel", r_add_matrix_kernel, 4);
     rb_define_singleton_method(mod, "add_variant", r_add_variant, 5);
     rb_define_singleton_method(mod, "add_wave32_variant", r_add_wave32_variant, 5);
+    rb_define_singleton_method(mod, "add_wave64_variant", r_add_wave64_variant, 5);
     rb_define_singleton_method(mod, "dispatch", r_dispatch, 3);
     rb_define_singleton_method(mod, "record", r_record, 4);
     rb_define_singleton_method(mod, "record_grid", r_record_grid, 6);
