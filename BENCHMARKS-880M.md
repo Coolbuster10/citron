@@ -306,3 +306,39 @@ saved and reproduced for both models.
 One reproduction run (Swift, RFC prompt) failed once: greedy decoding returned token id 0xFFFFFFFF, i.e. the
 argmax found no valid logit (likely NaN). Two immediate reruns matched the saved reference. The laptop had
 suspended and resumed about 30 minutes earlier in the same session; no GPU reset was logged. Open issue.
+
+## 2026-12-14 — desktop stutter: compute queue and job budget
+
+Balanced profile, models on ntfs3. Each configuration: the 49K-token RFC prefill (32 output tokens) and an
+800-token DFlash2 decode (temperature 0, a 600-word story prompt), each with `diagnostics/frame-probe`
+running alongside (60 Hz desktop); plain decode of the summary prompt; and, in a separate run with
+`CITRON_DEBUG_JOB_TIMES=1` (jobs serialized), the longest GPU job of the prefill. "Today" is commit
+`7b2dca5` built separately (graphics queue, one job per layer group). All RFC outputs match the reference.
+Frame columns: late = interval > 1.5x the 16.7 ms median.
+
+| Configuration | Prefill tok/s | vs today | Decode | DFlash2 story | Longest job | Prefill frames | Decode frames |
+|---|---:|---:|---:|---:|---:|---|---|
+| today | 507.6 | — | 33.8 | 36.0 | ~0.8 s (GPU timestamps) | 7–8 s freeze every ~8 s | frozen (9 frames in 22 s) |
+| graphics, 150 ms | 498.5 | −1.8% | 34.1 | 35.3 | 197 ms | frozen (145 frames in 100 s) | 33 ms median, 11% late |
+| graphics, 80 ms | 455.4 | −10.3% | 31.7 | 35.9 | 112 ms | one 97 s freeze | frozen |
+| graphics, 50 ms | 461.8 | −9.0% | 31.6 | 36.6 | 70 ms | frozen (no frames) | frozen |
+| graphics, 33 ms | 429.4 | −15.4% | 33.3 | 36.0 | 50 ms | 64 ms median, 22 s freeze | frozen |
+| graphics, 80 ms, one job in flight | 440.4 | −13.2% | 33.5 | 35.7 | 115 ms | 67 ms median (~15 fps), max 121 ms | 33 ms median, 13% late |
+| compute, 80 ms | 450.9 | −11.2% | 33.2 | 35.6 | 114 ms | 0.4% late (probe partial) | 0.2% late, max 65 ms |
+| compute, LOW, 80 ms | 436.0 | −14.1% | 33.8 | 37.1 | 112 ms | 0.4% late, max 1.0 s | 0.5% late (partial) |
+| compute, LOW, 1000 ms | 486.1 | −4.2% | 33.6 | 36.1 | 1.08 s | 0.7% late, max 0.65 s | 0.3% late, max 152 ms |
+| compute, LOW, 150 ms | 449.1 | −11.5% | 32.4 | 32.7 | 201 ms | 0.6% late, max 1.0 s | 0.1% late, max 67 ms |
+| **compute, 150 ms (default)** | **470.4** | **−7.3%** | 33.5 | 35.6 | 210 ms | **0.6% late, max 71 ms** | **0.2% late, max 67 ms** |
+
+Two compute probes (marked partial) stopped receiving frames partway (window covered); the last three rows
+were re-measured with the window kept visible.
+
+Standard benchmarks, graphics queue (`CITRON_QUEUE=graphics`) vs the new default, alternating, outputs equal
+to `test/reference-880m/base`:
+
+| | graphics | compute (default) |
+|---|---:|---:|
+| `citron-bench dflash`, summary, temperature 0 | 62.60 / 62.05 tok/s | 61.38 / 60.55 tok/s |
+| `citron-bench ordinary`, summary, decode | 33.76 / 33.91 tok/s | 33.90 / 33.25 tok/s |
+
+(The 66.9 tok/s DFlash2 figure of the ntfs3 section was a different session; both queues measure lower today.)

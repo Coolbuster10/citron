@@ -113,9 +113,9 @@ module Citron
         prompt_start = clock
         prefill_seconds = prompt_eval_seconds = nil
         # The last prompt token goes through the decode step below.
-        share = PrefillPacer.share(graphs[0...-1])
-        while (width, mode = integrated ? pacer.choose(schedules, ids.size-pos-1, share)
-                                        : schedules.select { |w,_| w <= ids.size-pos-1 }.max_by(&:first))
+        longest = ->(mode) { chain[0...-1].map { |ctx| Compute.longest_segment(ctx, mode) }.max / 1000 }
+        while (width, mode, jobs = integrated ? pacer.choose(schedules, ids.size-pos-1, longest)
+                                              : schedules.select { |w,_| w <= ids.size-pos-1 }.max_by(&:first))
           embedding.write_inputs(active,ids.slice(pos,width))
           upcoming = ids.slice(pos+width,width)
           embedding.prefetch(upcoming) if upcoming && upcoming.size > 1
@@ -125,9 +125,8 @@ module Citron
             arena[g.position*4,positions.bytesize] = positions
             g.write_rope(arena,rope)
           end
-          started = clock
-          Compute.check(Compute.run_chain(chain,active.size-1,mode,integrated))
-          pacer.record(width, clock-started)
+          Compute.check(Compute.run_chain(chain,active.size-1,mode,jobs))
+          pacer.record(width, longest.(mode)) if integrated
           widths[width] += 1
           if mode == 1 && ENV['CITRON_PROFILE_PROMPT']
             collect_gpu_times(active[0...-1], :prompt_times, full_times) if full_times
@@ -140,6 +139,10 @@ module Citron
           pos += width
         end
         warn "prompt batches #{widths.map { |w,n| "#{n}x#{w}" }.join(' ')}" unless widths.empty?
+        if ENV['CITRON_DEBUG_JOB_TIMES']
+          count, longest, total = Compute.job_stats
+          warn format('prompt jobs %d, longest %.1f ms, mean %.1f ms', count, longest, count.positive? ? total/count : 0)
+        end
         if last_batch
           report_gpu_times(last_batch, 'last batch')
           report_gpu_times(full_times, "first #{pos} prompt tokens") if full_times

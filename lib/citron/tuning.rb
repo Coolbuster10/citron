@@ -10,7 +10,9 @@ module Citron
       matvec_wave: 32,     # subgroup size of the decode matrix-vector kernel (tile_matvec)
       matvec_lanes: 32,    # its lanes per row for rows longer than 512 columns
       verify_lanes: 32,    # the same for tile_prompt (8 tokens per tile: verification)
-      delta_tokens: 0      # most prompt tokens per DeltaNet scan dispatch (0: the whole batch)
+      delta_tokens: 0,     # most prompt tokens per DeltaNet scan dispatch (0: the whole batch)
+      split_tokens: 0,     # most tokens per dispatch of the largest independent-token kernels (0: all)
+      segment_dispatches: 16  # integrated GPUs: prompt schedules start a new command buffer every N dispatches
     }.freeze
 
     # Measured with diagnostics/sweep-tuning (see BENCHMARKS-880M.md).
@@ -19,7 +21,7 @@ module Citron
       # bit-identical. The matrix-vector kernels keep upstream's shapes: 64 lanes per row
       # (matvec_wave=64,matvec_lanes=64 / verify_lanes=64) is an unsupported opt-in whose
       # output is not reproducible (NOTES-880M.md).
-      /Radeon (880M|890M)/ => {delta_tokens: 256}
+      /Radeon (880M|890M)/ => {delta_tokens: 256, split_tokens: 512, segment_dispatches: 4}
     }.freeze
 
     def self.for(device)
@@ -42,6 +44,8 @@ module Citron
       raise ArgumentError, 'matvec_lanes must be 8, 16, 32 or 64 and fit the wave' unless [8,16,32,64].include?(t[:matvec_lanes]) && t[:matvec_lanes] <= t[:matvec_wave]
       raise ArgumentError, 'verify_lanes must be 8, 16, 32 or 64' unless [8,16,32,64].include?(t[:verify_lanes])  # tile_prompt runs wave64
       raise ArgumentError, 'delta_tokens must be 0 or a positive multiple of 4' unless t[:delta_tokens] >= 0 && (t[:delta_tokens] % 4).zero?
+      raise ArgumentError, 'segment_dispatches must be positive' unless t[:segment_dispatches].positive?
+      raise ArgumentError, 'split_tokens must be 0 or a positive multiple of 8' unless t[:split_tokens] >= 0 && (t[:split_tokens] % 8).zero?
     end
   end
 end

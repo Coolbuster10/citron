@@ -1,49 +1,64 @@
 module Citron
-  # Chooses each prompt batch's width so that no GPU job runs near the kernel's
-  # timeout (amdgpu lockup_timeout: 2 s by default), whatever the GPU's speed.
-  # A prompt batch is one job per layer group. The pacer times every batch and
-  # predicts the slowest job of a wider one from the latest cost per token and
-  # the largest group's share of the layers: the cost hardly changes with
-  # position, and wider batches are never costlier per token. It starts at 256
+  # Paces prompt batches on integrated GPUs, which share the GPU with the desktop
+  # compositor: no GPU job should hold the GPU longer than a short budget (the
+  # compositor waits behind it), and none may come near the kernel's 2 s timeout.
+  #
+  # Each width's prompt schedule is recorded in segments of a few dispatches, and
+  # each segment's GPU time is measured every run. The native submission packs
+  # consecutive segments into jobs of at most the budget. The pacer picks the
+  # widest schedule whose longest segment fits the budget: measured once that
+  # width has run, otherwise estimated from the longest segment per token seen so
+  # far. Wide batches stay efficient; only the jobs are short. It starts at 256
   # tokens and climbs from there.
   class PrefillPacer
-    JOB_BUDGET = 1.0  # seconds per job: half the default timeout
-    MARGIN = 1.25     # work outside the layers, uneven layer costs
+    DEFAULT_JOB_MS = 150   # measured on the 880M: prefill -7%, desktop smooth (compute queue)
     FLOOR = 256       # always allowed; the first measurement
 
-    # The slowest job's fraction of a prompt batch, from the groups' layer counts.
-    def self.share(graphs)
-      counts = graphs.map(&:layer_count)
-      counts.max.fdiv(counts.sum)
+    # CITRON_MAX_JOB_MS: the per-job budget in milliseconds.
+    def self.budget
+      ms = ENV.fetch('CITRON_MAX_JOB_MS', DEFAULT_JOB_MS).to_f
+      raise ArgumentError, 'CITRON_MAX_JOB_MS must be between 1 and 1000' unless ms.between?(1, 1000)
+      ms / 1000
     end
 
-    def initialize
-      @seconds_per_token = @ceiling = @last = nil
+    attr_reader :budget
+
+    def initialize(budget = PrefillPacer.budget)
+      @budget = budget
+      @segment_per_token = @ceiling = @last = nil
     end
 
-    # schedules: recorded [width, mode] pairs. Returns the widest one that fits in
-    # the remaining tokens and the budget, or nil if none fits.
-    def choose(schedules, remaining, share)
+    # schedules: recorded [width, mode] pairs; longest: mode => longest measured
+    # segment in seconds (nil if that schedule has not run). Returns
+    # [width, mode, job budget in ms] for the widest schedule that fits the
+    # remaining tokens and the budget, or nil if none fits.
+    def choose(schedules, remaining, longest)
       fitting = schedules.select { |width,_| width <= remaining }
-      @last = fitting.select { |width,_| allowed?(width, share) }.max_by(&:first) || fitting.min_by(&:first)
+      width, mode = fitting.select { |w,m| allowed?(w, longest.(m)) }.max_by(&:first) || fitting.min_by(&:first)
+      return unless width
+      @last = [width, mode]
+      [width, mode, (@budget * 1000).ceil]
     end
 
-    # Small widths carry fixed overheads that would overstate the cost per token.
-    def record(width, seconds)
-      @seconds_per_token = seconds / width if width >= FLOOR
+    # longest: the longest segment of the batch just run, in seconds.
+    def record(width, longest)
+      return unless longest&.positive? && width >= FLOOR   # small widths carry fixed overheads
+      rate = longest / width
+      @segment_per_token = @segment_per_token ? [rate, @segment_per_token].max : rate
     end
 
-    # After a lost device, stay below the width that was running.
+    # After a fault, stay below the width that was running.
     def shrink
       @ceiling = [(@last&.first || FLOOR*2) / 2, FLOOR].max
     end
 
     private
 
-    def allowed?(width, share)
+    def allowed?(width, measured)
       return true if width <= FLOOR
-      return false if !@seconds_per_token || (@ceiling && width > @ceiling)
-      @seconds_per_token * width * share * MARGIN <= JOB_BUDGET
+      return false if @ceiling && width > @ceiling
+      estimate = measured&.positive? ? measured : @segment_per_token && @segment_per_token * width
+      estimate ? estimate <= @budget : false
     end
   end
 end

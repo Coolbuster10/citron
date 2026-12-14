@@ -93,6 +93,12 @@ module Citron
         end
         shader = File.binread(shader_path('tile_matvec'))
         @tuning = Tuning.for(Compute.device_name(ctx))
+        # Integrated GPUs share the GPU with the desktop: prompt schedules are recorded in
+        # segments that PrefillPacer packs into short jobs. Discrete GPUs keep one buffer.
+        if Compute.integrated?(ctx)
+          @segment_dispatches = @tuning[:segment_dispatches]
+          Compute.check(Compute.time_segments(ctx))
+        end
         # 64 lanes per row reduce across a whole wave64: require that subgroup size.
         loader = @tuning[:matvec_wave] == 64 ? :add_wave64_variant : variant_loader('tile_matvec')
         @matvec_kernels = {}
@@ -222,7 +228,8 @@ module Citron
       end
     end
 
-    def record_prompt_rows(ctx, previous, width, dispatches)
+    # split: false keeps the schedule in one command buffer (verification widths).
+    def record_prompt_rows(ctx, previous, width, dispatches, split: true)
       if previous
         Compute.link(ctx, previous.first, @input*4, previous.last*4, width*input_width*4)
       else
@@ -231,7 +238,15 @@ module Citron
       Compute.input(ctx, @position*4, width*4)
       extra_inputs.each { |addr,words| Compute.input(ctx, addr*4, width*words*4) }
       record_input_transform(ctx,width)
-      dispatches.each { |kernel,params,groups,n,independent| record_grid(ctx,kernel,params,groups,n,independent) }
+      every = split && @segment_dispatches
+      joined = 0
+      dispatches.each_with_index do |(kernel,params,groups,n,independent),i|
+        record_grid(ctx,kernel,params,groups,n,independent)
+        next if independent
+        joined += 1
+        # A joined dispatch ends with a barrier: a safe place to start a new segment.
+        Compute.check(Compute.split(ctx)) if every && (joined % every).zero? && i+1 < dispatches.size
+      end
     end
 
     # An independent dispatch has no barrier of its own: the next dispatch

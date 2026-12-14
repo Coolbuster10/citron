@@ -138,6 +138,29 @@
   result with an object argument, through OpenAI chat and `/v1/messages`, streaming and not (12 cases).
   At temperature 0 the live repro reasons first and calls correctly; the failure needs sampling.
 
+## Desktop stutter (2026-12-14)
+
+- GNOME runs on the same iGPU. Measured with `diagnostics/frame-probe` (GTK 4 frame clock, 60 Hz) during
+  the 49K-token prefill and an 800-token DFlash2 decode, balanced profile, table in BENCHMARKS-880M.md.
+- Finding: on the graphics queue the compositor's work waits behind every job Citron has queued, not
+  only the running one. Today's build froze the desktop for each whole 4096-token batch (7–8 s). Shorter
+  jobs did not help there, because a batch's jobs are all queued at once (80 ms jobs: one 97 s freeze);
+  one job in flight removed the freezes but left ~15 fps. A compute-only queue is a separate hardware
+  ring: the compositor's graphics run alongside, ~60 fps even with ~1 s jobs.
+- Default on integrated GPUs: compute-only queue, normal priority, jobs of at most 150 ms (prefill −7%,
+  longest frame 71 ms). LOW global priority (`VK_KHR_global_priority`) is accepted by RADV but measured
+  worse (a ~1 s hitch in both low-priority runs, prefill −11.5%, DFlash2 −8%), so it is opt-in only.
+- Jobs: prompt schedules are recorded in segments (a new command buffer every 4 joined dispatches on the
+  880M, `segment_dispatches`; +0.2 GiB of GTT), each with start/end timestamps. A submission packs
+  consecutive segments up to the budget by their last measured durations; an unmeasured segment goes
+  alone. Packing by segment count failed: segments vary 10x.
+- Single dispatches set the floor: at 4096 tokens the PLE layer's half-plane projection took 193 ms and
+  gated sparse attention up to 98 ms. They are split into 512-token pieces (`split_tokens`), like the
+  DeltaNet scan: per-token base pointers move, results are bit-identical.
+- The pacer now picks the widest schedule whose longest measured segment fits the budget (estimated from
+  the longest segment per token for widths not yet run); it settles at 1024-token batches at 80–150 ms.
+- Compute queue cost: plain decode none; DFlash2 summary benchmark about −2% (62.6/62.1 vs 61.4/60.6).
+
 ## Prefill timing noise
 
 - Wall-clock prefill varies ±25% between identical runs; GPU time per batch varies ±5%. The difference is

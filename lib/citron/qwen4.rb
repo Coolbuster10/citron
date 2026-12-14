@@ -288,22 +288,52 @@ module Citron
     # 880M 2048 tokens cost 2.2x per token of 1024). Split it into consecutive
     # dispatches of at most delta_tokens: the state carries over through memory,
     # so the results are unchanged.
-    def record_prompt_rows(ctx, previous, width, dispatches)
-      limit = @tuning[:delta_tokens]
-      kernel = @prompt_kernels[['qwen4_delta_wave', nil, nil]]
-      if limit.positive? && kernel && width > limit
+    #
+    # The largest dispatches of independent tokens (the PLE layer's half-plane
+    # projection, gated sparse attention) are split the same way into split_tokens
+    # pieces, so no single dispatch holds the GPU long (integrated GPUs share it
+    # with the desktop). Each token's rows are addressed from base pointers, so a
+    # piece only moves them: results are unchanged.
+    def record_prompt_rows(ctx, previous, width, dispatches, split: true)
+      pieces = token_pieces
+      if pieces.any? { |kernel,(limit,_)| limit.positive? && kernel && width > limit }
         dispatches = dispatches.flat_map do |op|
-          next [op] unless op[0] == kernel
-          x, coefficients, state, result, kh, vh, batch, position = op[1].unpack('L8')
-          (0...batch).step(limit).map do |first|
-            params = [x+first*128*(2*kh+vh), coefficients+first*4*vh, state, result+first*128*vh,
-                      kh, vh, [limit, batch-first].min, position+first]
-            [kernel, params.pack('L*').ljust(64,"\0"), *op[2..]]
-          end
+          limit, piece = pieces[op[0]]
+          next [op] unless limit&.positive? && width > limit
+          (0...width).step(limit).map { |first| piece.(op, first, [limit, width-first].min) }
         end
         (@split_dispatches ||= {})[width] = dispatches   # for profiling labels
       end
-      super
+      super(ctx, previous, width, dispatches, split: split)
+    end
+
+    # kernel id => [tokens per piece, ->(dispatch, first token, tokens) { piece }]
+    def token_pieces
+      delta = @prompt_kernels[['qwen4_delta_wave', nil, nil]]
+      planes = @prompt_kernels[['qwen4_half_planes_prompt', nil, nil]]
+      gated = @prompt_kernels[['qwen4_sparse_gated', nil, nil]]
+      {
+        delta => [@tuning[:delta_tokens], lambda do |op, first, n|
+          x, coefficients, state, result, kh, vh, _, position = op[1].unpack('L8')
+          [op[0], [x+first*128*(2*kh+vh), coefficients+first*4*vh, state, result+first*128*vh,
+                   kh, vh, n, position+first].pack('L*').ljust(64,"\0"), *op[2..]]
+        end],
+        # Grid y counts groups of eight tokens.
+        planes => [@tuning[:split_tokens], lambda do |op, first, n|
+          a = op[1].unpack('L16')
+          cols, rows = a[3], a[9]
+          a[0] += first*cols
+          a[2] += first*rows
+          a[6] += first*rows unless a[6].zero?
+          a[7] += first unless a[7].zero?
+          [op[0], a.pack('L16'), op[2], n/8, *op[4..]]
+        end],
+        gated => [@tuning[:split_tokens], lambda do |op, first, n|
+          q, k, v, result, last, selected, gate, heads, kvheads, stride = op[1].unpack('L10')
+          [op[0], [q+first*heads*256, k, v, result+first*heads*256, last+first, selected+first*stride,
+                   gate+first*heads*512, heads, kvheads, stride].pack('L*').ljust(64,"\0"), op[2], n, *op[4..]]
+        end]
+      }.reject { |kernel,_| kernel.nil? }
     end
 
     def schedule_delta(args, groups)

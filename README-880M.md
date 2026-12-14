@@ -13,9 +13,11 @@ branch**: their GPU-specific behaviour is meant to stay upstream's (see "What ch
 
 - **Runs on the iGPU**: `CITRON_ANY_GPU=1` accepts any AMD GPU; large buffers come from GTT memory
   (the BIOS carve-out is tiny).
-- **No GPU timeouts**: amdgpu resets a ring after 2 s per job. Prompt batches are submitted as one job
-  per layer group, and a prefill pacer times every batch and picks the widest batch whose slowest job
-  should stay under 1 s. Long prompts prefill without any batch cap.
+- **No GPU timeouts, no frozen desktop**: amdgpu resets a ring after 2 s per job, and GNOME's compositor
+  runs on the same iGPU. Citron runs on a compute-only queue (a separate hardware ring, so the desktop's
+  graphics work is not queued behind it), records prompt schedules in short segments, measures each one,
+  and submits jobs of at most `CITRON_MAX_JOB_MS` (150 ms by default). A prefill pacer picks the widest
+  batch whose segments fit. Long prompts prefill without any batch cap while the desktop stays smooth.
 - **Survives GPU faults**: on `VK_ERROR_DEVICE_LOST`, or when the GPU returns unusable candidates (a token
   id outside the vocabulary, NaN logits), the server logs it, rebuilds its Vulkan state and retries the
   request once if nothing was sent yet; otherwise the request ends with an error naming the GPU fault.
@@ -127,6 +129,10 @@ no GPU memory. `/props` and `/v1/models` report vision support.
 | `CITRON_MAX_PREFILL_BATCH` | Optional cap on the prompt batch (smaller prompt workspace) |
 | `CITRON_TUNE` | GPU kernel shapes, e.g. `exact` (upstream shapes and output) or `matvec_lanes=32,...` |
 | `CITRON_DEBUG_LOSE_DEVICE` | Recovery tests: `N` simulates a lost device at prompt batch N; `real` causes one |
+| `CITRON_MAX_JOB_MS` | Integrated GPUs: longest GPU job in a prompt batch, 1–1000 ms (default 150) |
+| `CITRON_QUEUE` | Integrated GPUs: `graphics` runs on the graphics queue instead of the compute-only one |
+| `CITRON_QUEUE_PRIORITY` | Integrated GPUs: `low` requests a low global queue priority (measured: no benefit) |
+| `CITRON_DEBUG_JOB_TIMES` | Waits for every GPU job and reports the longest (slower; measurement only) |
 | `CITRON_DEBUG_INVALID_OUTPUT` | Recovery tests: `N` corrupts the Nth generated-token output (id 0xFFFFFFFF, NaN) |
 | `CITRON_PROFILE_PROMPT_MODE` | Time one prompt schedule (e.g. 28 for 2048-token pacer batches) |
 | `CITRON_PROFILE_DRAFT_ROUND` | With `CITRON_PROFILE_DRAFT=1`, time draft round N |
@@ -135,7 +141,9 @@ no GPU memory. `/props` and `/v1/models` report vision support.
 
 - **All GPUs**: device-loss recovery, the server features, n-gram prefetch, and the extra prompt
   schedules recorded in each graph (unused on discrete GPUs).
-- **Integrated GPUs** (Vulkan device type): per-layer-group prompt jobs and the prefill pacer.
+- **Integrated GPUs** (Vulkan device type): the compute-only queue (`CITRON_QUEUE=graphics` to opt out),
+  segmented prompt schedules, jobs of at most `CITRON_MAX_JOB_MS`, and the prefill pacer. The largest
+  token-parallel dispatches are split into 512-token pieces on the 880M (bit-identical).
 - **Radeon 880M/890M** (`lib/citron/tuning.rb`): 256-token DeltaNet prefill scans, bit-identical to
   upstream. Temperature-0 output matches upstream; `CITRON_TUNE=exact` also drops the scan split.
 - **Unsupported opt-in**: 64 lanes per row in the matrix-vector kernels
@@ -153,6 +161,9 @@ no GPU memory. `/props` and `/v1/models` report vision support.
   shapes (`--draft` for verification, `--prefill PROMPT` for DeltaNet scans), e.g. after driver or kernel
   updates. `bin/citron-bench` and `sweep-tuning` refuse to run unless the platform power profile is
   `balanced`, and record it.
+- `diagnostics/frame-probe SECONDS OUT.tsv` opens a small animated window and records every frame
+  interval the compositor delivers; `diagnostics/frame-stats OUT.tsv [FROM TO]` summarizes a time
+  window (late frames, longest gap). Keep the window visible: GNOME stops sending frames to hidden ones.
 
 ## Benchmarks
 
@@ -164,11 +175,12 @@ Details and methods in [BENCHMARKS-880M.md](BENCHMARKS-880M.md), design notes in
 |---|---:|---:|
 | Decode, summary prompt (256 tokens) | 31.2 tok/s | 33.8 tok/s (same output as upstream) |
 | DFlash2 decode, summary prompt | 54.1 tok/s | 66.9 tok/s |
-| Prefill, 49K-token RFC prompt, no batch cap | GPU reset (257 tok/s with a 256 cap) | 471–497 tok/s |
+| Prefill, 49K-token RFC prompt, no batch cap | GPU reset (257 tok/s with a 256 cap) | 470 tok/s (508 with the desktop frozen) |
 | Server, prose at temperature 1.0, drafter loaded | 21.7 tok/s | 31.4 tok/s (32.4 without drafter) |
 | Image encode, 640×488 (CPU) | — | 1.3 s |
 | Model swap in one server | — | 10–18 s |
 | Claude Code, prefill of later turns | — | under 1 s (whole conversation cached) |
+| Desktop during a 49K-token prefill (60 Hz) | froze 7–8 s every ~8 s | 0.6% late frames, longest 71 ms |
 
 Models on an NTFS partition mounted with the ntfs3 kernel driver; with ntfs-3g (FUSE) prefill was about a
 third slower and DFlash2 about 12% slower, because ntfs-3g drops the n-gram table's page cache whenever a
@@ -177,3 +189,10 @@ bandwidth (dense weights at ~79 of ~90 GB/s).
 
 For comparison, llama.cpp (Vulkan, UD-IQ4_XS) on the same laptop: about 25 tok/s decode, 440 tok/s
 prefill at pp4096.
+
+## Acknowledgements
+
+- The engine is [Citron](https://github.com/kazuho/citron) by Kazuho Oku; this branch only adapts it.
+- The GSQ-RCO quantization of Qwen4-35B-A3B is by [ISTA-DASLab](https://huggingface.co/ISTA-DASLab).
+- The DFlash2 drafter is by RadixArk, in the GGUF conversion by [gufo-org](https://huggingface.co/gufo-org).
+- The port and tuning were built with [Claude Code](https://claude.com/claude-code) (Anthropic).

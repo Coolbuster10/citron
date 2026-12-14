@@ -193,7 +193,7 @@ module Citron
           end
         end
         Compute.check(Compute.begin_extra(ctx, mode-2))
-        record_prompt_rows(ctx,previous,width,dispatches)
+        record_prompt_rows(ctx,previous,width,dispatches,split: false)
         record_aux_outputs(ctx,width)
         Compute.output(ctx,@output*4,width*@output_size*4) if readback
         Compute.check(Compute.finish(ctx))
@@ -326,16 +326,15 @@ module Citron
       offset = 0
       schedules = [[@batch,1]] + @active.first.first.tail_modes + [[1,0]]
       schedules.reject! { |_,mode| Qwen4PromptGraph::LADDER_MODES.value?(mode) } unless @integrated
-      @share ||= PrefillPacer.share(@active[0...-1].map(&:first))
+      longest = ->(mode) { @chain[0...-1].map { |ctx| Compute.longest_segment(ctx, mode) }.max / 1000 }
       while offset < ids.size
-        width, mode = if @integrated
-                        pacer.choose(schedules,ids.size-offset,@share)
-                      else
-                        schedules.select { |w,_| w <= ids.size-offset }.max_by(&:first)
-                      end
-        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        forward(ids.slice(offset,width),mode,false,upcoming:ids.slice(offset+width,width))
-        pacer.record(width,Process.clock_gettime(Process::CLOCK_MONOTONIC)-started)
+        width, mode, jobs = if @integrated
+                              pacer.choose(schedules,ids.size-offset,longest)
+                            else
+                              schedules.select { |w,_| w <= ids.size-offset }.max_by(&:first)
+                            end
+        forward(ids.slice(offset,width),mode,false,upcoming:ids.slice(offset+width,width),jobs:jobs)
+        pacer.record(width,longest.(mode)) if @integrated
         yield(@position-width,width) if block_given?
         offset += width
       end
@@ -427,7 +426,8 @@ module Citron
     # outlasts the kernel's timeout on a slow GPU, so the kernel really resets it.
     @@prompt_batches = 0
 
-    def run(mode,head,checkpoint:false)
+    # jobs: segments per GPU job for a paced prompt batch (see Compute.run_chain).
+    def run(mode,head,checkpoint:false,jobs:nil)
       if !head && (fault = ENV['CITRON_DEBUG_LOSE_DEVICE'])
         @@prompt_batches += 1
         if fault == 'real' && @@prompt_batches == 1
@@ -438,12 +438,12 @@ module Citron
         end
       end
       # Without the head this is a prompt batch: submit one GPU job per layer group.
-      Compute.check(Compute.run_target(@chain,@active.size,head ? 1 : 0,mode,@deferred_restore || -1,checkpoint ? 1 : 0,!head && @integrated))
+      Compute.check(Compute.run_target(@chain,@active.size,head ? 1 : 0,mode,@deferred_restore || -1,checkpoint ? 1 : 0,!head && jobs))
       @deferred_restore = nil
     end
 
     # upcoming: the next prompt tokens, whose n-gram rows are read during this batch.
-    def forward(ids,mode,head,checkpoint:false,upcoming:nil)
+    def forward(ids,mode,head,checkpoint:false,upcoming:nil,jobs:nil)
       raise RangeError, 'input exceeds context' if @position+ids.size > @capacity
       @embedding.write_inputs(@active,ids)
       @embedding.prefetch(upcoming) if upcoming && upcoming.size > 1
@@ -470,7 +470,7 @@ module Citron
         phase = @pending ? @langfix_phase.dup : @langfix_phase
         graph.write_langfix_phase(arena,phase,ids)
       end
-      run(mode,head,checkpoint:checkpoint)
+      run(mode,head,checkpoint:checkpoint,jobs:jobs)
       @pending_prompt_features = mode == 1 && @batch > Qwen4VerifierGraph::TAIL_WIDTH
       @tokens&.concat(ids) unless @pending
       @position += ids.size

@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 
 #define MAX_TIMESTAMPS 8192
@@ -38,6 +39,16 @@ struct Compute {
     VkDescriptorSet set;
     VkCommandPool commands;
     VkCommandBuffer cmd, decode_cmd, prompt_cmd, extra[EXTRA_COMMANDS];
+    // Prompt schedules (mode 1 and extra slots) may continue in more command
+    // buffers ("segments"), so a submission can pack them into short GPU jobs.
+    VkCommandBuffer *more[1 + EXTRA_COMMANDS];
+    uint32_t more_count[1 + EXTRA_COMMANDS];
+    // With segment timing, each segment writes start/end timestamps; its last
+    // measured duration lets a submission pack segments into jobs of a budget.
+    VkQueryPool segment_timers;
+    uint32_t segment_queries, open_segment;
+    uint32_t *segment_query[1 + EXTRA_COMMANDS];   // first query of segment k
+    float *segment_ms[1 + EXTRA_COMMANDS];         // last duration, 0 = unmeasured
     VkQueryPool timers;
     float timestamp_ns;
     uint32_t timed_dispatches;
@@ -49,6 +60,7 @@ void citron_free(Compute *c) {
     if (c->device) {
         vkDeviceWaitIdle(c->device);
         vkDestroyQueryPool(c->device, c->timers, NULL);
+        if (c->segment_timers) vkDestroyQueryPool(c->device, c->segment_timers, NULL);
         vkDestroyCommandPool(c->device, c->commands, NULL);
         vkDestroyDescriptorPool(c->device, c->descriptors, NULL);
         for (uint32_t i = 0; i < c->pipeline_count; ++i)
@@ -67,6 +79,9 @@ void citron_free(Compute *c) {
         if (c->owns_device) vkDestroyDevice(c->device, NULL);
     }
     if (c->owns_device && c->instance) vkDestroyInstance(c->instance, NULL);
+    for (uint32_t i = 0; i < 1 + EXTRA_COMMANDS; ++i) {
+        free(c->more[i]); free(c->segment_query[i]); free(c->segment_ms[i]);
+    }
     free(c->spans);
     free(c);
 }
@@ -256,12 +271,43 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         if (!families) { rc = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail; }
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, families);
         while (family < n && !(families[family].queueFlags & VK_QUEUE_COMPUTE_BIT)) ++family;
+        // Integrated GPUs share the GPU with the desktop: they run on a compute-only queue,
+        // a separate hardware ring, so the compositor's graphics work is not queued behind
+        // Citron's jobs (on the graphics queue the desktop froze for whole prompt batches).
+        // CITRON_QUEUE=graphics keeps the graphics queue.
+        const char *queue_choice = getenv("CITRON_QUEUE");
+        if (c->integrated && !(queue_choice && !strcmp(queue_choice, "graphics")))
+            for (uint32_t f = 0; f < n; ++f)
+                if ((families[f].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(families[f].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
+                    families[f].timestampValidBits == 64) { family = f; break; }
         timestamps = family < n && families[family].timestampValidBits == 64;
         free(families);
         if (family == n) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
         float priority = 1;
         VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
             .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
+        // CITRON_QUEUE_PRIORITY=low asks for a low global (system-wide) queue priority.
+        // Accepted by RADV, but measured no better for the desktop than the compute queue
+        // alone and slower for Citron, so it is not the default.
+        const char *priority_choice = getenv("CITRON_QUEUE_PRIORITY");
+        const char *priority_extension = NULL;
+        if (c->integrated && priority_choice && !strcmp(priority_choice, "low")) {
+            uint32_t count = 0;
+            vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, NULL);
+            VkExtensionProperties *available = calloc(count, sizeof(*available));
+            if (available) {
+                vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, available);
+                for (uint32_t i = 0; i < count && !priority_extension; ++i)
+                    if (!strcmp(available[i].extensionName, "VK_KHR_global_priority")) priority_extension = "VK_KHR_global_priority";
+                for (uint32_t i = 0; i < count && !priority_extension; ++i)
+                    if (!strcmp(available[i].extensionName, "VK_EXT_global_priority")) priority_extension = "VK_EXT_global_priority";
+                free(available);
+            }
+        }
+        VkDeviceQueueGlobalPriorityCreateInfoKHR global = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR,
+            .globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR};
+        if (priority_extension) qi.pNext = &global;
         VkPhysicalDeviceVulkan13Features v13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
         VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v13};
         vkGetPhysicalDeviceFeatures2(gpu, &features);
@@ -291,11 +337,23 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
             .storageBuffer16BitAccess = cooperative, .pNext = &v12};
         if (!cooperative) v12.pNext = NULL;
         v13.pNext = &v11;
-        const char *extensions[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME};
+        const char *extensions[2];
+        uint32_t extension_count = 0;
+        if (cooperative) extensions[extension_count++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+        if (priority_extension) extensions[extension_count++] = priority_extension;
         VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .pNext = &v13,
-            .enabledExtensionCount = cooperative ? 1u : 0u, .ppEnabledExtensionNames = extensions};
-        CHECK(vkCreateDevice(gpu, &di, NULL, &c->device));
+            .enabledExtensionCount = extension_count, .ppEnabledExtensionNames = extensions};
+        rc = vkCreateDevice(gpu, &di, NULL, &c->device);
+        if (rc != VK_SUCCESS && priority_extension) {
+            fprintf(stderr, "citron: low queue priority refused (Vulkan %d); using the default priority\n", rc);
+            qi.pNext = NULL;
+            di.enabledExtensionCount = cooperative ? 1u : 0u;
+            rc = vkCreateDevice(gpu, &di, NULL, &c->device);
+        }
+        if (rc != VK_SUCCESS) goto fail;
+        if (c->integrated)
+            fprintf(stderr, "citron: queue family %u%s\n", family, priority_extension ? ", low global priority" : "");
         vkGetDeviceQueue(c->device, family, 0, &c->queue);
     }
     c->family = family;
@@ -619,8 +677,13 @@ void citron_output(Compute *c, uint64_t offset, uint32_t bytes) {
                    VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
 }
 
+#define SEGMENT_QUERIES 16384
+static void start_segment(Compute *c);
+static void end_segment(Compute *c);
+
 int citron_finish(Compute *c) {
     if (c->invalid_transfer) return VK_ERROR_INITIALIZATION_FAILED;
+    end_segment(c);
     barrier(c, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
     return vkEndCommandBuffer(c->cmd);
 }
@@ -704,6 +767,7 @@ int citron_begin_prompt(Compute *c) {
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     rc = vkBeginCommandBuffer(c->cmd, &begin);
     if (rc == VK_SUCCESS && c->profile_mode == 1 && c->timers) vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
+    if (rc == VK_SUCCESS) start_segment(c);
     return rc;
 }
 
@@ -722,7 +786,104 @@ int citron_begin_extra(Compute *c, unsigned slot) {
     rc = vkBeginCommandBuffer(c->cmd, &begin);
     if (rc == VK_SUCCESS && c->profile_mode == c->recording_mode && c->timers)
         vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
+    if (rc == VK_SUCCESS) start_segment(c);
     return rc;
+}
+
+// Time every segment recorded from now on (prompt schedules of integrated GPUs).
+int citron_time_segments(Compute *c) {
+    if (c->segment_timers || !c->timestamp_ns) return VK_SUCCESS;
+    VkQueryPoolCreateInfo qp = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = SEGMENT_QUERIES};
+    return vkCreateQueryPool(c->device, &qp, NULL, &c->segment_timers);
+}
+
+static void start_segment(Compute *c) {
+    if (!c->segment_timers || c->recording_mode < 1 || c->segment_queries + 2 > SEGMENT_QUERIES) return;
+    uint32_t slot = (uint32_t)c->recording_mode - 1, k = c->more_count[slot];
+    uint32_t *queries = realloc(c->segment_query[slot], (k + 1) * sizeof(*queries));
+    float *ms = realloc(c->segment_ms[slot], (k + 1) * sizeof(*ms));
+    if (queries) c->segment_query[slot] = queries;
+    if (ms) c->segment_ms[slot] = ms;
+    if (!queries || !ms) return;
+    uint32_t q = c->segment_queries;
+    c->segment_queries += 2;
+    queries[k] = q + 1;   // 0 marks an untimed segment
+    ms[k] = 0;
+    vkCmdResetQueryPool(c->cmd, c->segment_timers, q, 2);
+    vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->segment_timers, q);
+    c->open_segment = q + 1;
+}
+
+static void end_segment(Compute *c) {
+    if (!c->open_segment) return;
+    vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->segment_timers, c->open_segment);
+    c->open_segment = 0;
+}
+
+// The longest last-measured segment of a schedule across these groups, 0 if none.
+double citron_longest_segment(Compute *c, int mode) {
+    if (mode < 1 || mode >= 2 + EXTRA_COMMANDS || !c->segment_ms[mode-1]) return 0;
+    double longest = 0;
+    for (uint32_t k = 0; k <= c->more_count[mode-1]; ++k)
+        if (c->segment_ms[mode-1][k] > longest) longest = c->segment_ms[mode-1][k];
+    return longest;
+}
+
+// End the current segment of the schedule being recorded and continue it in a new
+// command buffer. Barriers order commands across command buffers and submissions
+// on one queue; a full one starts the segment so a split can go anywhere.
+int citron_split(Compute *c) {
+    if (c->recording_mode < 1) return VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t slot = (uint32_t)c->recording_mode - 1;
+    end_segment(c);
+    VkResult rc = vkEndCommandBuffer(c->cmd);
+    if (rc != VK_SUCCESS) return rc;
+    VkCommandBuffer *grown = realloc(c->more[slot], (c->more_count[slot] + 1) * sizeof(*grown));
+    if (!grown) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    c->more[slot] = grown;
+    VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    rc = vkAllocateCommandBuffers(c->device, &ca, &grown[c->more_count[slot]]);
+    if (rc != VK_SUCCESS) return rc;
+    c->cmd = grown[c->more_count[slot]++];
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    rc = vkBeginCommandBuffer(c->cmd, &begin);
+    if (rc == VK_SUCCESS) {
+        memory_barrier(c->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
+                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        start_segment(c);
+    }
+    return rc;
+}
+
+// Segments of a schedule including its first command buffer.
+uint32_t citron_segments(Compute *c, int mode) {
+    if (mode < 1 || mode >= 2 + EXTRA_COMMANDS) return 1;
+    return 1 + c->more_count[mode - 1];
+}
+
+// CITRON_DEBUG_JOB_TIMES: wait for every job and record its duration (serializes jobs).
+static double segment_duration(Compute *c, uint32_t where) {
+    uint32_t mode = where >> 16, k = where & 0xffff;
+    if (mode < 1 || !c->segment_ms[mode-1] || k > c->more_count[mode-1]) return 0;
+    return c->segment_ms[mode-1][k];
+}
+
+static void record_duration(Compute *c, uint32_t where) {
+    uint32_t mode = where >> 16, k = where & 0xffff;
+    if (mode < 1 || !c->segment_query[mode-1] || k > c->more_count[mode-1] || !c->segment_query[mode-1][k]) return;
+    uint64_t ticks[2];
+    if (vkGetQueryPoolResults(c->device, c->segment_timers, c->segment_query[mode-1][k] - 1, 2, sizeof(ticks), ticks,
+                              sizeof(*ticks), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS || ticks[1] < ticks[0]) return;
+    c->segment_ms[mode-1][k] = (float)((ticks[1] - ticks[0]) * (double)c->timestamp_ns / 1e6);
+}
+
+static double job_max_ms, job_total_ms;
+static uint32_t job_count;
+void citron_job_stats(double out[3]) {
+    out[0] = job_count; out[1] = job_max_ms; out[2] = job_total_ms;
+    job_count = 0; job_max_ms = job_total_ms = 0;
 }
 
 // The verifier copies disjoint live/saved state ranges under one dependency.
@@ -737,33 +898,81 @@ void citron_local_copies(Compute *c, const VkBufferCopy *copies, uint32_t count)
 
 // Submit complete device-side schedules in order, with a single host wait for
 // the result. A speculative round can restore, checkpoint and verify here.
-// With separate set, each command buffer is its own vkQueueSubmit call, so the
-// kernel sees one job per layer group: its GPU timeout (2 s by default on
-// amdgpu) applies per job, and a long prompt batch must not count as one.
-// (Mesa may merge several VkSubmitInfos of one call into one job.)
-static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps, uint32_t n, int separate) {
+// jobs: 0 submits everything as one kernel job; -1 one job per layer group (all
+// its segments); n > 0 jobs of at most n command buffers. The kernel's GPU
+// timeout (2 s by default on amdgpu) and the compositor's wait for the GPU
+// apply per job, so long prompt batches go out as several. Each job is its own
+// vkQueueSubmit call (Mesa may merge the VkSubmitInfos of one call).
+static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps, uint32_t n, int jobs) {
     if (!count || !n || n > 3) return VK_ERROR_INITIALIZATION_FAILED;
-    VkCommandBuffer cmds[n * count];
-    uint32_t total = 0;
+    uint32_t capacity = 0;
     for (uint32_t s = 0; s < n; ++s) {
         uint32_t length = steps[2*s], mode = steps[2*s+1];
         if (!length || length > count || mode >= 2 + EXTRA_COMMANDS) return VK_ERROR_INITIALIZATION_FAILED;
+        for (uint32_t i = 0; i < length; ++i) capacity += citron_segments(groups[i], (int)mode);
+    }
+    VkCommandBuffer *cmds = malloc(capacity * sizeof(*cmds));
+    uint32_t *group_end = malloc(capacity * sizeof(*group_end));
+    Compute **owner = malloc(capacity * sizeof(*owner));
+    uint32_t *where = malloc(capacity * sizeof(*where));   // (mode << 16) | segment
+    if (!cmds || !group_end || !owner || !where) { free(cmds); free(group_end); free(owner); free(where); return VK_ERROR_OUT_OF_HOST_MEMORY; }
+    uint32_t total = 0;
+    for (uint32_t s = 0; s < n; ++s) {
+        uint32_t length = steps[2*s], mode = steps[2*s+1];
         for (uint32_t i = 0; i < length; ++i) {
             Compute *c = groups[i];
             VkCommandBuffer cmd = mode >= 2 ? c->extra[mode-2] :
                                   mode == 1 ? c->prompt_cmd : (c->decode_cmd ? c->decode_cmd : c->cmd);
-            if (!cmd) return VK_ERROR_INITIALIZATION_FAILED;
+            if (!cmd) { free(cmds); free(group_end); free(owner); free(where); return VK_ERROR_INITIALIZATION_FAILED; }
+            owner[total] = c; where[total] = mode << 16; group_end[total] = 0;
             cmds[total++] = cmd;
+            if (mode >= 1)
+                for (uint32_t k = 0; k < c->more_count[mode-1]; ++k) {
+                    owner[total] = c; where[total] = (mode << 16) | (k + 1); group_end[total] = 0;
+                    cmds[total++] = c->more[mode-1][k];
+                }
+            group_end[total-1] = 1;
         }
     }
+    static int timed = -1;
+    if (timed < 0) { const char *e = getenv("CITRON_DEBUG_JOB_TIMES"); timed = e && *e && strcmp(e, "0"); }
     VkResult rc = VK_SUCCESS;
-    for (uint32_t i = 0; rc == VK_SUCCESS && i < (separate ? total : 1); ++i) {
+    for (uint32_t start = 0; rc == VK_SUCCESS && start < total;) {
+        uint32_t end = start + 1;
+        if (jobs == 0) end = total;
+        else if (jobs < 0) while (end < total && !group_end[end-1]) ++end;
+        else {
+            // Pack measured segments up to the budget (ms); unmeasured ones go alone.
+            double sum = segment_duration(owner[start], where[start]);
+            if (sum > 0)
+                while (end < total) {
+                    double next = segment_duration(owner[end], where[end]);
+                    if (next <= 0 || sum + next > jobs) break;
+                    sum += next;
+                    ++end;
+                }
+        }
         VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            .commandBufferCount = separate ? 1 : total, .pCommandBuffers = cmds + i};
+            .commandBufferCount = end - start, .pCommandBuffers = cmds + start};
+        struct timespec t0, t1;
+        if (timed && jobs) clock_gettime(CLOCK_MONOTONIC, &t0);
         rc = vkQueueSubmit(groups[0]->queue, 1, &submit, VK_NULL_HANDLE);
+        if (timed && jobs && rc == VK_SUCCESS) {
+            rc = vkQueueWaitIdle(groups[0]->queue);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+            job_total_ms += ms; ++job_count;
+            if (ms > job_max_ms) job_max_ms = ms;
+            if (ms > 100) fprintf(stderr, "citron: long GPU job %.1f ms: mode %u, command buffers %u-%u of %u (call %u)\n",
+                                  ms, steps[2*n-1], start, end-1, total, job_count);
+        }
+        start = end;
     }
     // Wait even after a failed submit: earlier jobs may still be running.
     VkResult idle = vkQueueWaitIdle(groups[0]->queue);
+    if (rc == VK_SUCCESS && idle == VK_SUCCESS)
+        for (uint32_t i = 0; i < total; ++i) record_duration(owner[i], where[i]);
+    free(cmds); free(group_end); free(owner); free(where);
     return rc == VK_SUCCESS ? idle : rc;
 }
 
