@@ -137,6 +137,7 @@ static VkResult create_mapped_buffer(Compute *c,uint32_t bytes,int transfer) {
     for (uint32_t j=0;j<mem.memoryTypeCount;j++) {
         VkMemoryPropertyFlags properties=mem.memoryTypes[j].propertyFlags;
         if (!(req.memoryTypeBits & (1u<<j)) || (properties & flags)!=flags) continue;
+        if (mem.memoryHeaps[mem.memoryTypes[j].heapIndex].size < req.size) continue;  /* APU: carve-out too small */
         int local=(properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)!=0;
         int cached=(properties & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)!=0;
         // The resident buffer handles GPU arithmetic. Readback spans also
@@ -156,6 +157,20 @@ fail:
     return rc;
 }
 
+/* APU port: on integrated GPUs (Radeon 880M/860M...) the DEVICE_LOCAL heap is only the BIOS
+ * carve-out (often 512 MiB), while the GPU reads system RAM (GTT) at the same speed. Pick a
+ * DEVICE_LOCAL type only when its heap can hold the allocation; otherwise any type whose heap can. */
+static uint32_t citron_pick_local(const VkPhysicalDeviceMemoryProperties *mem, uint32_t bits, VkDeviceSize size) {
+    for (int pass = 0; pass < 2; ++pass)
+        for (uint32_t j = 0; j < mem->memoryTypeCount; ++j) {
+            if (!(bits & (1u << j))) continue;
+            if (mem->memoryHeaps[mem->memoryTypes[j].heapIndex].size < size) continue;
+            if (pass == 0 && !(mem->memoryTypes[j].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) continue;
+            return j;
+        }
+    return mem->memoryTypeCount;
+}
+
 /* Match the board rather than just the Navi 31 PCI ID shared by several models. */
 static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu,
                            VkPhysicalDeviceProperties *props, char *error) {
@@ -172,7 +187,8 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
             for (uint32_t i = 0; i < count; ++i) {
                 if (index >= 0 && i != (uint32_t)index) continue;
                 vkGetPhysicalDeviceProperties(devices[i], props);
-                if (props->vendorID == 0x1002 && strstr(props->deviceName, "7900 XTX")) {
+                const char *any = getenv("CITRON_ANY_GPU");
+                if (props->vendorID == 0x1002 && (strstr(props->deviceName, "7900 XTX") || (any && *any && strcmp(any, "0")))) {
                     *gpu = devices[i];
                     free(devices);
                     return VK_SUCCESS;
@@ -190,7 +206,7 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
         if (index >= 0)
             snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128, "Vulkan GPU index %d was not found", index);
         else
-            strcpy(error, "No Radeon RX 7900 XTX is visible to Vulkan");
+            strcpy(error, "No Radeon RX 7900 XTX is visible to Vulkan (set CITRON_ANY_GPU=1 to try another AMD GPU)");
     }
     return VK_ERROR_INITIALIZATION_FAILED;
 }
@@ -315,9 +331,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
             VkPhysicalDeviceMemoryProperties mem;
             vkGetBufferMemoryRequirements(c->device, c->workspace, &req);
             vkGetPhysicalDeviceMemoryProperties(c->gpu, &mem);
-            uint32_t i = 0;
-            while (i < mem.memoryTypeCount && (!(req.memoryTypeBits & (1u << i)) ||
-                   !(mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
+            uint32_t i = citron_pick_local(&mem, req.memoryTypeBits, req.size);
             if (i == mem.memoryTypeCount) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
             VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = i};
             CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->workspace_memory));
@@ -416,9 +430,7 @@ static int allocate_local(Compute *c) {
     vkGetBufferMemoryRequirements(c->device, c->local_buffer, &req);
     VkPhysicalDeviceMemoryProperties mem;
     vkGetPhysicalDeviceMemoryProperties(c->gpu, &mem);
-    uint32_t i = 0;
-    while (i < mem.memoryTypeCount && (!(req.memoryTypeBits & (1u << i)) ||
-           !(mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
+    uint32_t i = citron_pick_local(&mem, req.memoryTypeBits, req.size);
     if (i == mem.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
     VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = req.size, .memoryTypeIndex = i};

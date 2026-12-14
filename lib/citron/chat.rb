@@ -37,7 +37,9 @@ module Citron
         content = msg['content']
         if content.is_a?(Array)
           content = content.map do |part|
-            raise ArgumentError, 'expected a text content part' unless part.is_a?(Hash) && part['type'] == 'text'
+            raise ArgumentError, 'expected a text content part' unless part.is_a?(Hash)
+            # APU port: this engine has no vision; keep the conversation going instead of failing on images/files
+            next "[#{part['type'] || 'attachment'} omitted: this model can't see images or files]" unless part['type'] == 'text'
             checked(part['text'])
           end.join
         end

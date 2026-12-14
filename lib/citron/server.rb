@@ -93,7 +93,7 @@ module Citron
       @model = GGUF.new(path)
       @capacity = context_size
       Generation.validate_model(@model, @capacity)
-      @name = @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
+      @name = ENV['CITRON_MODEL_ID'] || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))  # APU port: stable id
       @draft, @gpu_index = draft, gpu_index
       @vocab = Vocab.open(path)
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
@@ -135,7 +135,8 @@ module Citron
                  return error(res, 415, 'Expected application/json') unless req['content-type'].to_s.split(';').first == 'application/json'
                  data = JSON.parse(req.body.to_s)
                  raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
-                 return error(res, 404, 'Unknown model', 'model_not_found') if data['model'] && data['model'] != @name
+                 # APU port: one model per server, like llama-server, so any requested name is served
+                 return error(res, 404, 'Unknown model', 'model_not_found') if ENV['CITRON_STRICT_MODEL'] && data['model'] && data['model'] != @name
                  return completion(res, data, route == '/v1/chat/completions', req['x-conversation-id'])
                else return error(res, 404, 'Unknown endpoint')
                end
