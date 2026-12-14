@@ -1,5 +1,6 @@
 require_relative 'qwen4_prompt_graph'
 require_relative 'dflash2'
+require_relative 'prefill_pacer'
 
 module Citron
   module Generation
@@ -101,24 +102,33 @@ module Citron
         warn 'ready after %.3f s, %d prompt tokens, batch %d, context %d' % [ready-start, ids.size, batch, capacity]
         pos = generated = 0
         full_times = Hash.new(0.0) if ENV['CITRON_PROFILE_PROMPT'] == 'full'
-        widths = [[batch,1]] + graphs.first.tail_modes
+        schedules = [[batch,1]] + graphs.first.tail_modes
+        pacer = PrefillPacer.new
+        widths = Hash.new(0)
         prompt_start = clock
         prefill_seconds = prompt_eval_seconds = nil
-        widths.each do |width, mode|
-          while width > 1 && pos+width < ids.size
-            embedding.write_inputs(active,ids.slice(pos,width))
-            positions = (pos...pos+width).to_a.pack('L<*')
-            active[0...-1].each do |g,_,arena|
-              arena[g.position*4,positions.bytesize] = positions
-            end
-            Compute.check(Compute.run_chain(chain,active.size-1,mode))
-            collect_gpu_times(active[0...-1], :prompt_times, full_times) if full_times && mode == 1
-            pos += width
+        # The last prompt token goes through the decode step below.
+        share = PrefillPacer.share(graphs[0...-1])
+        while (width, mode = pacer.choose(schedules, ids.size-pos-1, share))
+          embedding.write_inputs(active,ids.slice(pos,width))
+          positions = (pos...pos+width).to_a.pack('L<*')
+          active[0...-1].each do |g,_,arena|
+            arena[g.position*4,positions.bytesize] = positions
           end
-          if mode == 1 && ENV['CITRON_PROFILE_PROMPT'] && pos > 0
-            report_gpu_times(collect_gpu_times(active[0...-1], :prompt_times), 'last batch')
-            report_gpu_times(full_times, "first #{pos} prompt tokens") if full_times
+          started = clock
+          Compute.check(Compute.run_chain(chain,active.size-1,mode,true))
+          pacer.record(width, clock-started)
+          widths[width] += 1
+          if mode == 1 && ENV['CITRON_PROFILE_PROMPT']
+            collect_gpu_times(active[0...-1], :prompt_times, full_times) if full_times
+            last_batch = collect_gpu_times(active[0...-1], :prompt_times)
           end
+          pos += width
+        end
+        warn "prompt batches #{widths.map { |w,n| "#{n}x#{w}" }.join(' ')}" unless widths.empty?
+        if last_batch
+          report_gpu_times(last_batch, 'last batch')
+          report_gpu_times(full_times, "first #{pos} prompt tokens") if full_times
         end
         id = ids[pos]
         history = ids.last(Sampling::HISTORY+1)[0...-1] if sampling.penalties?

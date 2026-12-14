@@ -6,7 +6,7 @@ module Citron
   # Single-sequence text decode. Each instance records a consecutive group of layers.
   class Graph
     KERNELS = %w[decode attention_tile prepare].freeze
-    attr_reader :input, :output, :position, :checkpoints, :ctx
+    attr_reader :input, :output, :position, :checkpoints, :ctx, :layer_count
     attr_writer :storage_bytes
     protected attr_reader :weights
 
@@ -35,6 +35,7 @@ module Citron
       @capacity = capacity
       @position = alloc(1)
       @input = alloc(input_width)
+      @layer_count = layers.size
       @output = layers.reduce(@input) { |x, layer| build_layer(x, layer) }
       @output_size = input_width
       if logits

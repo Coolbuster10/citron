@@ -7,7 +7,7 @@ module Citron
     SPACING = 8192
     MAX_CHECKPOINTS = 32
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
-    attr_reader :cached_tokens
+    attr_reader :cached_tokens, :device_losses, :gpu_error
 
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192)
       @looped = Weights.loop_adapter(looped) if looped
@@ -16,6 +16,8 @@ module Citron
       @parked = []
       @checkpoints = {}
       @model, @vocab, @capacity, @draft, @gpu_index = model, vocab, capacity, draft, gpu_index
+      @device_losses = 0
+      @pacer = PrefillPacer.new
     end
 
     def close
@@ -29,9 +31,46 @@ module Citron
       @checkpoints = {}
     end
 
-    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
+    # A lost device (GPU ring reset) kills every context: attempt releases them and the
+    # next bind rebuilds the Vulkan state, re-uploading the weights. Parked sessions are
+    # host copies and stay valid. Retry once if no token has been emitted yet.
+    def generate(ids, limit, **options)
+      attempts = 0
+      begin
+        emitted = false
+        attempt(ids, limit, **options) do |id|
+          emitted = true
+          yield id
+        end
+      rescue Compute::DeviceLost => e
+        attempts += 1
+        @device_losses += 1
+        @pacer.shrink
+        warn "citron: GPU device lost (#{@device_losses} since start): #{e.message}; rebuilding Vulkan state"
+        rebuild(options.fetch(:sampling).for_generation(@vocab, ids), ids.size-1)
+        retrying = attempts == 1 && !emitted
+        warn "citron: Vulkan state rebuilt, #{retrying ? 'retrying the request' : 'failing the request'}"
+        retry if retrying
+        raise
+      end
+    end
+
+    private def rebuild(sampling, prompt_tokens)
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      bind(sampling, prompt_tokens)
+      @gpu_error = nil
+      warn 'citron: GPU rebuild took %.1f s' % (Process.clock_gettime(Process::CLOCK_MONOTONIC)-started)
+    rescue StandardError => e
+      @gpu_error = "GPU device lost and the rebuild failed: #{e.message}"
+      warn "citron: #{@gpu_error}"
+      release_graph
+      raise
+    end
+
+    private def attempt(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
       sampling = sampling.for_generation(@vocab, ids)
       bind(sampling,ids.size-1)
+      @gpu_error = nil
       boundary = ids.size - 1
       position = select_session(key,ids,boundary,reuse)
       unless position == @target.position
@@ -53,7 +92,7 @@ module Citron
           # Everything before this suffix falls out of the drafter's sliding window.
           @drafter.rewind(nil)
         end
-        @target.prefill(ids.slice(pos,stop-pos)) do |first,n|
+        @target.prefill(ids.slice(pos,stop-pos), pacer: @pacer) do |first,n|
           next unless @drafter
           offset = [stop-2048-first,0].max
           retained = [n-2048,0].max

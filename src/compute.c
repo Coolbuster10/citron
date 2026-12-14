@@ -5,7 +5,7 @@
 #include <string.h>
 
 #define MAX_TIMESTAMPS 8192
-#define EXTRA_COMMANDS 23
+#define EXTRA_COMMANDS 28
 
 typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
 
@@ -724,7 +724,11 @@ void citron_local_copies(Compute *c, const VkBufferCopy *copies, uint32_t count)
 
 // Submit complete device-side schedules in order, with a single host wait for
 // the result. A speculative round can restore, checkpoint and verify here.
-static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps, uint32_t n) {
+// With separate set, each command buffer is its own vkQueueSubmit call, so the
+// kernel sees one job per layer group: its GPU timeout (2 s by default on
+// amdgpu) applies per job, and a long prompt batch must not count as one.
+// (Mesa may merge several VkSubmitInfos of one call into one job.)
+static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps, uint32_t n, int separate) {
     if (!count || !n || n > 3) return VK_ERROR_INITIALIZATION_FAILED;
     VkCommandBuffer cmds[n * count];
     uint32_t total = 0;
@@ -739,14 +743,20 @@ static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps,
             cmds[total++] = cmd;
         }
     }
-    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = total, .pCommandBuffers = cmds};
-    VkResult rc = vkQueueSubmit(groups[0]->queue, 1, &submit, VK_NULL_HANDLE);
-    return rc == VK_SUCCESS ? vkQueueWaitIdle(groups[0]->queue) : rc;
+    VkResult rc = VK_SUCCESS;
+    for (uint32_t i = 0; rc == VK_SUCCESS && i < (separate ? total : 1); ++i) {
+        VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = separate ? 1 : total, .pCommandBuffers = cmds + i};
+        rc = vkQueueSubmit(groups[0]->queue, 1, &submit, VK_NULL_HANDLE);
+    }
+    // Wait even after a failed submit: earlier jobs may still be running.
+    VkResult idle = vkQueueWaitIdle(groups[0]->queue);
+    return rc == VK_SUCCESS ? idle : rc;
 }
 
-int citron_run_chain(Compute **groups, uint32_t count, int mode) {
+int citron_run_chain(Compute **groups, uint32_t count, int mode, int separate) {
     uint32_t step[] = {count,(uint32_t)mode};
-    return run_sequence(groups,count,step,1);
+    return run_sequence(groups,count,step,1,separate);
 }
 
 // Feature injection writes committed K/V. Queue it immediately before the
@@ -754,17 +764,17 @@ int citron_run_chain(Compute **groups, uint32_t count, int mode) {
 int citron_run_draft(Compute *c, uint32_t inject_mode) {
     if (inject_mode!=2 && inject_mode!=3) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t steps[]={1,inject_mode,1,0};
-    return run_sequence(&c,1,steps,2);
+    return run_sequence(&c,1,steps,2,0);
 }
 
 // Prefix restoration is optional and belongs to the next target read. The
 // selected experts themselves are discovered entirely inside the FFN shaders.
-int citron_run_target(Compute **groups, uint32_t count, int head, uint32_t mode, int restore, int checkpoint) {
+int citron_run_target(Compute **groups, uint32_t count, int head, uint32_t mode, int restore, int checkpoint, int separate) {
     if (count < 2 || restore < -1 || (restore > 13 && restore != 24)) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t steps[6], n = 0, trunk = count-1;
     if (restore >= 0) { steps[2*n] = trunk; steps[2*n+1] = (uint32_t)restore; ++n; }
     if (checkpoint) { steps[2*n] = trunk; steps[2*n+1] = 5; ++n; }
     steps[2*n] = head ? count : trunk;
     steps[2*n+1] = mode;
-    return run_sequence(groups,count,steps,n+1);
+    return run_sequence(groups,count,steps,n+1,separate);
 }

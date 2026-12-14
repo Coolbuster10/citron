@@ -18,7 +18,7 @@ class PromptCacheTest < Minitest::Test
       @tokens.slice!(n..)
       raise 'wrong attention rows' unless @rows.first(n) == @tokens
     end
-    def prefill(ids)
+    def prefill(ids, pacer: nil)
       n = position
       @rows[n,ids.size] = ids
       @tokens.concat(ids)
@@ -48,6 +48,55 @@ class PromptCacheTest < Minitest::Test
   def warm(cache, ids, key=nil, reuse:true)
     cache.generate(ids,0,sampling:@sampling,seed:1,reuse:reuse,key:key)
     cache.cached_tokens
+  end
+
+  # Each open builds a fresh target; the first `losses` prefills report a lost device.
+  def with_losing_cache(losses, broken_rebuild: false)
+    opens = 0
+    cache = Citron::PromptCache.new(nil,nil,32768)
+    open = lambda do |*, **, &ready|
+      opens += 1
+      raise 'Vulkan returned -3' if broken_rebuild && opens == 2
+      target = Target.new
+      target.define_singleton_method(:prefill) do |ids,**options,&block|
+        if losses.positive?
+          losses -= 1
+          raise Citron::Compute::DeviceLost, 'Vulkan returned -4 (device lost)'
+        end
+        super(ids,**options,&block)
+      end
+      ready.call(target)
+    end
+    Citron::Qwen4Verifier.stub(:open, open) { yield cache, -> { opens } }
+  ensure
+    cache.close
+  end
+
+  def test_device_loss_rebuilds_and_retries_once
+    with_losing_cache(1) do |cache, opens|
+      capture_io { assert_equal 0,warm(cache,[1,2,3]) }
+      assert_equal [1,2],[cache.device_losses,opens.call]
+      assert_nil cache.gpu_error
+      assert_equal 2,warm(cache,[1,2,3,4])
+    end
+  end
+
+  def test_second_device_loss_fails_the_request_but_leaves_a_working_device
+    with_losing_cache(2) do |cache, opens|
+      capture_io { assert_raises(Citron::Compute::DeviceLost) { warm(cache,[1,2,3]) } }
+      assert_equal [2,3],[cache.device_losses,opens.call]
+      assert_nil cache.gpu_error
+      assert_equal 0,warm(cache,[1,2,3])
+    end
+  end
+
+  def test_failed_rebuild_is_reported_until_a_request_succeeds
+    with_losing_cache(1, broken_rebuild: true) do |cache, _|
+      capture_io { assert_raises(RuntimeError) { warm(cache,[1,2,3]) } }
+      assert_match(/rebuild failed/,cache.gpu_error)
+      assert_equal 0,warm(cache,[1,2,3])
+      assert_nil cache.gpu_error
+    end
   end
 
   def test_four_sessions_restore_exact_rows_and_evict_the_least_recently_used

@@ -16,8 +16,9 @@ module Citron
     BACKBONE_MATRIX_FORMATS = %w[Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
     attr_reader :ple_input
 
-    # APU port: small GPUs take longer per prompt batch, and the kernel resets the GPU when one job
-    # runs past its timeout (~10 s). CITRON_MAX_PREFILL_BATCH caps the batch (largest supported size at or below).
+    # APU port: PrefillPacer keeps each GPU job short at any width; the widest schedule
+    # only sizes the prompt workspace. CITRON_MAX_PREFILL_BATCH optionally caps it to save
+    # memory (largest supported size at or below).
     def self.prefill_batch(tokens, **options)
       batch = prefill_batch_upstream(tokens, **options)
       cap = ENV['CITRON_MAX_PREFILL_BATCH'].to_i

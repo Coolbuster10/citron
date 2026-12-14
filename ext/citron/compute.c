@@ -117,22 +117,27 @@ static unsigned chain_count(VALUE array, VALUE count) {
     return n;
 }
 
-static VALUE run_chain(VALUE self, VALUE array, VALUE count, VALUE mode) {
+// An optional last argument submits one job per group (prompt batches).
+static VALUE run_chain(int argc, VALUE *argv, VALUE self) {
+    VALUE array, count, mode, separate;
+    rb_scan_args(argc, argv, "31", &array, &count, &mode, &separate);
     unsigned n = chain_count(array, count);
     VALUE storage;
     Compute **items = RB_ALLOCV_N(Compute *, storage, n);
     chain(array, items, n);
-    int status = citron_run_chain(items, n, NUM2INT(mode));
+    int status = citron_run_chain(items, n, NUM2INT(mode), RTEST(separate));
     RB_ALLOCV_END(storage);
     return INT2NUM(status);
 }
 
-static VALUE run_target(VALUE self, VALUE array, VALUE count, VALUE head, VALUE mode, VALUE restore, VALUE checkpoint) {
+static VALUE run_target(int argc, VALUE *argv, VALUE self) {
+    VALUE array, count, head, mode, restore, checkpoint, separate;
+    rb_scan_args(argc, argv, "61", &array, &count, &head, &mode, &restore, &checkpoint, &separate);
     unsigned n = chain_count(array, count);
     VALUE storage;
     Compute **items = RB_ALLOCV_N(Compute *, storage, n);
     chain(array, items, n);
-    int status = citron_run_target(items, n, NUM2INT(head), NUM2UINT(mode), NUM2INT(restore), NUM2INT(checkpoint));
+    int status = citron_run_target(items, n, NUM2INT(head), NUM2UINT(mode), NUM2INT(restore), NUM2INT(checkpoint), RTEST(separate));
     RB_ALLOCV_END(storage);
     return INT2NUM(status);
 }
@@ -289,8 +294,8 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "mapped", mapped, 1);
     rb_define_singleton_method(mod, "compact_staging", compact, 3);
     rb_define_singleton_method(mod, "transfer_address", transfer, 3);
-    rb_define_singleton_method(mod, "run_chain", run_chain, 3);
-    rb_define_singleton_method(mod, "run_target", run_target, 6);
+    rb_define_singleton_method(mod, "run_chain", run_chain, -1);
+    rb_define_singleton_method(mod, "run_target", run_target, -1);
     rb_define_singleton_method(mod, "workspace_masks", r_workspace_masks, 3);
     rb_define_singleton_method(mod, "device_name", r_device_name, 1);
     rb_define_singleton_method(mod, "host_table_offset", r_host_table_offset, 1);

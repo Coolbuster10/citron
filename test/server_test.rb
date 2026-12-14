@@ -158,13 +158,32 @@ class ServerTest < Minitest::Test
     assert_equal 0.0, reply.dig('timings','predicted_per_second')
   end
 
+  def test_health_reports_a_gpu_that_could_not_be_rebuilt
+    error = nil
+    @cache.define_singleton_method(:gpu_error) { error }
+    @cache.define_singleton_method(:device_losses) { 1 }
+    get = lambda do
+      res = Response.new(200)
+      @server.handle(Request.new('/health','GET',''),res)
+      [res.status,JSON.parse(res.body)]
+    end
+    assert_equal [200,{'status'=>'ok','device_losses'=>1}],get.call
+    error = 'GPU device lost and the rebuild failed: Vulkan returned -3'
+    status,body = get.call
+    assert_equal [503,'error',error],[status,body['status'],body.dig('error','message')]
+  end
+
   def test_rejects_bad_requests_before_streaming
     [{messages:[]},{messages:[{role:'user',content:7}]},{prompt:'x',max_tokens:0}].each do |data|
       status,body = request(data.merge(stream:true), data.key?(:prompt) ? '/v1/completions' : '/v1/chat/completions')
       assert_equal 400,status
       assert_equal 'invalid_request_error',JSON.parse(body).dig('error','type')
     end
+    # The APU port serves any model name unless CITRON_STRICT_MODEL is set.
+    ENV['CITRON_STRICT_MODEL'] = '1'
     status,_ = request({model:'absent',prompt:'x'},'/v1/completions')
     assert_equal 404,status
+  ensure
+    ENV.delete('CITRON_STRICT_MODEL')
   end
 end

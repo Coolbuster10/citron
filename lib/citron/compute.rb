@@ -64,7 +64,13 @@ module Citron
       end
     end
 
+    # VK_ERROR_DEVICE_LOST: the kernel reset the GPU, for example after a job ran past
+    # its timeout. Every context on the device is dead and must be freed and recreated.
+    class DeviceLost < RuntimeError; end
+    DEVICE_LOST = -4
+
     def self.check(status)
+      raise DeviceLost, "Vulkan returned #{status} (device lost)" if status == DEVICE_LOST
       raise "Vulkan returned #{status}" unless status.zero?
     end
 

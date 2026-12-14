@@ -1,4 +1,5 @@
 require_relative 'qwen4_prompt_graph'
+require_relative 'prefill_pacer'
 
 module Citron
   # All widths share a single set of weights, KV caches and recurrent state.
@@ -309,17 +310,19 @@ module Citron
 
     def active_weight_bytes(gguf: false) = @active.sum { |g,_,_| g.active_weight_bytes(gguf:gguf) }
 
-    def prefill(ids)
+    def prefill(ids, pacer: PrefillPacer.new)
       raise 'pending verification' if @pending
       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
       offset = 0
-      widths = [[@batch,1]] + @active.first.first.tail_modes + [[1,0]]
-      widths.each do |width,mode|
-        while offset+width <= ids.size
-          forward(ids.slice(offset,width),mode,false)
-          yield(@position-width,width) if block_given?
-          offset += width
-        end
+      schedules = [[@batch,1]] + @active.first.first.tail_modes + [[1,0]]
+      @share ||= PrefillPacer.share(@active[0...-1].map(&:first))
+      while offset < ids.size
+        width, mode = pacer.choose(schedules,ids.size-offset,@share)
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        forward(ids.slice(offset,width),mode,false)
+        pacer.record(width,Process.clock_gettime(Process::CLOCK_MONOTONIC)-started)
+        yield(@position-width,width) if block_given?
+        offset += width
       end
     end
 
@@ -403,8 +406,24 @@ module Citron
 
     private
 
+    # Fault injection for recovery tests. CITRON_DEBUG_LOSE_DEVICE=N reports a lost
+    # device instead of running the Nth prompt batch of this process. With =real, the
+    # first prompt batch is preceded by the widest prompt schedule as one GPU job, which
+    # outlasts the kernel's timeout on a slow GPU, so the kernel really resets it.
+    @@prompt_batches = 0
+
     def run(mode,head,checkpoint:false)
-      Compute.check(Compute.run_target(@chain,@active.size,head ? 1 : 0,mode,@deferred_restore || -1,checkpoint ? 1 : 0))
+      if !head && (fault = ENV['CITRON_DEBUG_LOSE_DEVICE'])
+        @@prompt_batches += 1
+        if fault == 'real' && @@prompt_batches == 1
+          warn "citron: CITRON_DEBUG_LOSE_DEVICE=real: running #{@batch} prompt tokens as one GPU job"
+          Compute.check(Compute.run_target(@chain,@active.size,0,1,-1,0,false))
+        elsif @@prompt_batches == fault.to_i
+          raise Compute::DeviceLost, "simulated device loss at prompt batch #{fault}"
+        end
+      end
+      # Without the head this is a prompt batch: submit one GPU job per layer group.
+      Compute.check(Compute.run_target(@chain,@active.size,head ? 1 : 0,mode,@deferred_restore || -1,checkpoint ? 1 : 0,!head))
       @deferred_restore = nil
     end
 
