@@ -43,6 +43,21 @@
 - Fault switches: `CITRON_DEBUG_LOSE_DEVICE=N` (simulated loss at the Nth prompt batch),
   `=real` (runs the widest schedule as one job once; needs a prompt longer than the widest batch).
 
+## DFlash2 governor (goal 0b)
+
+- At temperature 1.0 drafts are mostly rejected (prose: drafting ~20 tok/s vs plain ~30), at 0 they
+  pay twice over. Acceptance alone doesn't capture the round cost, so the governor compares measured
+  tok/s of each mode.
+- `DFlash2::Governor` (one per server, in `PromptCache`; not used when sampling is greedy throughout,
+  nor by the CLI): decides per 64 decoded tokens. Fresh server: one drafting segment, one plain
+  segment, then the faster mode (EWMA, weight 0.3). Probes the other mode after 12 segments,
+  backing off to 24 and 48 while probes confirm the choice, back to 12 after a flip. Logs every
+  change: `citron: dflash2 drafting off (faster; drafting 20.1 tok/s, plain 30.2 tok/s)`.
+- Plain mode reuses DFlash2's existing near-capacity path: target `step`, then `inject(pos,1)` so the
+  drafter's 2048-token window has every position when drafting resumes. Injections can't be batched
+  later: the target's feature tap holds only the last forward's rows.
+- Dead end: probing every 12 segments cost ~5% (each 64-token probe at 20 instead of 30 tok/s is ~1 s).
+
 ## Tooling
 
 - `rake test` needs minitest 5 (minitest 6 removed `stub`); it is not installed system-wide here.

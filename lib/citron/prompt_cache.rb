@@ -18,6 +18,7 @@ module Citron
       @model, @vocab, @capacity, @draft, @gpu_index = model, vocab, capacity, draft, gpu_index
       @device_losses = 0
       @pacer = PrefillPacer.new
+      @governor = DFlash2::Governor.new if draft
     end
 
     def close
@@ -115,8 +116,10 @@ module Citron
       if @drafter
         @drafter.inject(boundary,1,defer:true)
         adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
+        # Greedy decoding always drafts; sampled decoding drafts only while it pays.
         DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
-                       Random.new(seed ^ 0x85ebca6b),(ENV['CITRON_DFLASH2_CONFIDENCE'] || 0.35).to_f,adaptive,&emit)  # APU port: tunable
+                       Random.new(seed ^ 0x85ebca6b),(ENV['CITRON_DFLASH2_CONFIDENCE'] || 0.35).to_f,adaptive,
+                       governor: sampling.greedy_throughout? ? nil : @governor,&emit)  # APU port: tunable confidence
       else
         limit.times do |i|
           break if Vocab.eog?(@vocab,token)

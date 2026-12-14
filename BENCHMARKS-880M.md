@@ -1,7 +1,8 @@
 # Benchmarks on the Radeon 880M (Vivobook S14)
 
 Ryzen AI 9 365, Radeon 880M (gfx1150, 12 CUs), 30.5 GiB LPDDR5X-7500, kernel 7.3, Mesa RADV.
-Power profile "balanced". Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, drafter `DFlash2-Q8_0`.
+**Power profile: "balanced"** for every run in this file (`/sys/firmware/acpi/platform_profile`,
+checked before each session); compare only numbers taken in the same profile. Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, drafter `DFlash2-Q8_0`.
 Outputs are in `build/iterate/<label>.txt` (not committed). Run-to-run noise is a few percent.
 
 Common setup (fish):
@@ -53,3 +54,28 @@ Recovery tests:
 - Real (`CITRON_DEBUG_LOSE_DEVICE=real`, server, no cap, RFC prompt): kernel `ring gfx_0.0.0 timeout`
   and ring reset at 20:11:40; Citron got `Vulkan returned -4`, rebuilt in 14.1 s, retried and answered
   (3 min 44 s in all); `/health` 200, `device_losses: 1`; the process stayed up.
+
+## 2026-12-13 — goal 0b: DFlash2 governor (sampled decoding)
+
+Before: `6d4509e`. After: `a6da2d4`. Power profile: balanced.
+
+Server as launched by `llm` (context 32768, `--cache-ram 2048 --cache-sessions 2`,
+`CITRON_DFLASH2_CONFIDENCE=0.25`, no prefill cap), on port 8090, driven by a client that sends chat
+requests with `enable_thinking: false` and reads `timings.predicted_per_second`:
+- prose: three ~500-word writing prompts, temperature 1.0, `max_tokens` 700, seeds 1000×round+i,
+  two rounds (6 requests);
+- math: one step-by-step train problem, temperature 0, `max_tokens` 1500.
+
+| Server | Prose, temperature 1.0 | Math, temperature 0 |
+|---|---|---|
+| no drafter | 30.04 tok/s | 32.12 tok/s |
+| drafter, before (always drafts) | 21.67 tok/s | 66.93 tok/s |
+| drafter, governor, probe every 12 segments | 28.51 tok/s | 66.69 tok/s |
+| drafter, governor, probes back off 12→24→48 (committed) | **29.28 tok/s** (second round alone 29.6 vs 30.0 without drafter) | **68.15 tok/s** |
+
+The prose total includes the one drafting segment a fresh server always starts with and its probes.
+In plain mode the governor measured 29.9–30.2 tok/s, so the per-token drafter injection costs little;
+the remaining ~1% is probing. Per-request spread is ±2%.
+
+Greedy path unchanged: `bin/citron-bench dflash` (summary prompt, temperature 0) output matches the
+baseline, 53.74 tok/s (baseline 54.13), 45 rounds, 4.133 tokens/round.
