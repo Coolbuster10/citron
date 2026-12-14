@@ -43,6 +43,7 @@ class PhaseSamplingTest < Minitest::Test
     second = ((1..16).to_a + [0.0] * 256).pack('e*')
     handle = Object.new
     handle.define_singleton_method(:lattice) { |_, _| first + second }
+    handle.define_singleton_method(:vocab_size) { 248_320 }
     proposals = Citron::DFlash2.propose(handle, 0, 3, 3, @thinking, Random.new(1), 0)
     assert_equal CLOSE, proposals[0][0]
     assert_equal 16, proposals[0][1].size

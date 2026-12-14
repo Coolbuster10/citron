@@ -177,12 +177,13 @@ class ServerTest < Minitest::Test
     error = nil
     @cache.define_singleton_method(:gpu_error) { error }
     @cache.define_singleton_method(:device_losses) { 1 }
+    @cache.define_singleton_method(:invalid_outputs) { 2 }
     get = lambda do
       res = Response.new(200)
       @server.handle(Request.new('/health','GET',''),res)
       [res.status,JSON.parse(res.body)]
     end
-    assert_equal [200,{'status'=>'ok','device_losses'=>1,'model'=>'test-model'}],get.call
+    assert_equal [200,{'status'=>'ok','device_losses'=>1,'invalid_outputs'=>2,'model'=>'test-model'}],get.call
     error = 'GPU device lost and the rebuild failed: Vulkan returned -3'
     status,body = get.call
     assert_equal [503,'error',error],[status,body['status'],body.dig('error','message')]
@@ -205,6 +206,7 @@ class ServerTest < Minitest::Test
       cache.define_singleton_method(:gpu_error) { nil }
       cache.define_singleton_method(:draft_stats) { nil }
       cache.define_singleton_method(:device_losses) { 0 }
+      cache.define_singleton_method(:invalid_outputs) { 0 }
       cache.define_singleton_method(:generate) { |_ids, _limit, timings:, **| timings.start_prompt(1,0); timings.finish_prompt }
       cache
     end
@@ -328,6 +330,29 @@ class ServerTest < Minitest::Test
     assert_equal 'kept', Citron::Anthropic.assistant_message([{'type' => 'thinking', 'thinking' => 'kept', 'signature' => 'other'}])['reasoning_content']
     status, body = request({model: 'test-model', messages: []}, '/v1/messages')
     assert_equal [400, 'error', 'invalid_request_error'], [status, JSON.parse(body)['type'], JSON.parse(body).dig('error','type')]
+  end
+
+  def test_gpu_fault_mid_stream_ends_with_a_clear_error
+    fault = lambda do |_ids, _limit, timings:, **, &emit|
+      timings.start_prompt(1, 0)
+      timings.finish_prompt
+      emit.call(0)
+      raise Citron::Compute::InvalidOutput, 'bad logits'
+    end
+    @cache.stub(:generate, fault) do
+      Citron::Vocab.stub(:tokens, [11, 12]) do
+        Citron::Vocab.stub(:piece, ->(_, _) { 'one' }) do
+          res = Response.new(200)
+          capture_io do
+            @server.handle(Request.new('/v1/chat/completions', 'POST', JSON.generate(messages: [{role: 'user', content: 'Hi'}], stream: true)), res)
+            io = StringIO.new
+            res.body.call(io)
+            events = io.string.scan(/^data: (\{.*\})$/).flatten.map { |l| JSON.parse(l) }
+            assert_match(/GPU fault during generation \(bad logits\).*retry/, events.last.dig('error', 'message'))
+          end
+        end
+      end
+    end
   end
 
   def test_rejects_bad_requests_before_streaming

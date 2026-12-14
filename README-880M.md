@@ -16,8 +16,10 @@ branch**: their GPU-specific behaviour is meant to stay upstream's (see "What ch
 - **No GPU timeouts**: amdgpu resets a ring after 2 s per job. Prompt batches are submitted as one job
   per layer group, and a prefill pacer times every batch and picks the widest batch whose slowest job
   should stay under 1 s. Long prompts prefill without any batch cap.
-- **Survives a lost GPU**: on `VK_ERROR_DEVICE_LOST` the server rebuilds its Vulkan state and retries the
-  request (once, if nothing was sent yet); `/health` reports device losses and a failed rebuild (503).
+- **Survives GPU faults**: on `VK_ERROR_DEVICE_LOST`, or when the GPU returns unusable candidates (a token
+  id outside the vocabulary, NaN logits), the server logs it, rebuilds its Vulkan state and retries the
+  request once if nothing was sent yet; otherwise the request ends with an error naming the GPU fault.
+  `/health` counts device losses and invalid outputs and returns 503 if a rebuild failed.
 - **DFlash2 governor**: with sampling, drafting is often slower than plain decode. The server measures
   both per 64 decoded tokens and uses the faster, re-probing now and then; greedy requests always draft.
 - **Images** (`--mmproj`): OpenAI `image_url` parts (data and http(s) URLs) through llama.cpp's mtmd
@@ -125,6 +127,7 @@ no GPU memory. `/props` and `/v1/models` report vision support.
 | `CITRON_MAX_PREFILL_BATCH` | Optional cap on the prompt batch (smaller prompt workspace) |
 | `CITRON_TUNE` | GPU kernel shapes, e.g. `exact` (upstream shapes and output) or `matvec_lanes=32,...` |
 | `CITRON_DEBUG_LOSE_DEVICE` | Recovery tests: `N` simulates a lost device at prompt batch N; `real` causes one |
+| `CITRON_DEBUG_INVALID_OUTPUT` | Recovery tests: `N` corrupts the Nth generated-token output (id 0xFFFFFFFF, NaN) |
 | `CITRON_PROFILE_PROMPT_MODE` | Time one prompt schedule (e.g. 28 for 2048-token pacer batches) |
 | `CITRON_PROFILE_DRAFT_ROUND` | With `CITRON_PROFILE_DRAFT=1`, time draft round N |
 

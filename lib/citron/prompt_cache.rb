@@ -8,7 +8,7 @@ module Citron
     MAX_CHECKPOINTS = 32
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
     # draft_stats: the last generation's DFlash2 proposals ({proposed:, accepted:}), or nil.
-    attr_reader :cached_tokens, :device_losses, :gpu_error, :draft_stats
+    attr_reader :cached_tokens, :device_losses, :invalid_outputs, :gpu_error, :draft_stats
 
     # images: a Vision::Encoder whose rows the prompt ids may contain (negative ids).
     # governor and pacer may be shared with earlier caches (per model, per server).
@@ -21,7 +21,7 @@ module Citron
       @parked = []
       @checkpoints = {}
       @model, @vocab, @capacity, @draft, @gpu_index = model, vocab, capacity, draft, gpu_index
-      @device_losses = 0
+      @device_losses = @invalid_outputs = 0
       @pacer = pacer || PrefillPacer.new
       @governor = governor || (DFlash2::Governor.new if draft)
     end
@@ -50,9 +50,14 @@ module Citron
         end
       rescue Compute::DeviceLost => e
         attempts += 1
-        @device_losses += 1
-        @pacer.shrink
-        warn "citron: GPU device lost (#{@device_losses} since start): #{e.message}; rebuilding Vulkan state"
+        if e.is_a?(Compute::InvalidOutput)
+          @invalid_outputs += 1
+          warn "citron: GPU output invalid (#{@invalid_outputs} since start): #{e.message}; rebuilding Vulkan state"
+        else
+          @device_losses += 1
+          @pacer.shrink
+          warn "citron: GPU device lost (#{@device_losses} since start): #{e.message}; rebuilding Vulkan state"
+        end
         rebuild(options.fetch(:sampling).for_generation(@vocab, ids), ids.size-1)
         retrying = attempts == 1 && !emitted
         warn "citron: Vulkan state rebuilt, #{retrying ? 'retrying the request' : 'failing the request'}"
@@ -67,7 +72,7 @@ module Citron
       @gpu_error = nil
       warn 'citron: GPU rebuild took %.1f s' % (Process.clock_gettime(Process::CLOCK_MONOTONIC)-started)
     rescue StandardError => e
-      @gpu_error = "GPU device lost and the rebuild failed: #{e.message}"
+      @gpu_error = "GPU fault and the rebuild failed: #{e.message}"
       warn "citron: #{@gpu_error}"
       release_graph
       raise

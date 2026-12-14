@@ -148,6 +148,8 @@ module Citron
       @next_pos=pos+n
     end
 
+    def vocab_size = @vocab
+
     def flush_injection
       return unless @pending_injection
       Compute.check(Compute.run_chain(@chain,1,@pending_injection))

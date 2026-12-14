@@ -1159,6 +1159,8 @@ module Citron
     # Embedding rows of image rows, by id: an object answering row(id).
     attr_writer :images
 
+    def vocab_size = @embedding.dims.last
+
     def checkpoint = @history.dup
     def restore(history) = @history.replace(history)
 

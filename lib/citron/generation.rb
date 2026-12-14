@@ -182,9 +182,12 @@ module Citron
           end
           addr = graphs.last.output*4
           if greedy
+            # Greedy decode reads back only the argmax id; NaN logits leave it invalid.
             id = active.last.last[addr,4].unpack1('L<')
+            raise Compute::InvalidOutput, "GPU returned an invalid token id #{id}" if id >= embedding.vocab_size
           else
             row = active.last.last[addr,8*top_k]
+            Compute.check_candidates([row], embedding.vocab_size, 'target')
             id = sampling.sample(row,rng)
           end
           break if Vocab.eog?(vocab,id)

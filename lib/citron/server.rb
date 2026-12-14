@@ -164,7 +164,7 @@ module Citron
       error(res, 400, e.message, anthropic: anthropic)
     rescue StandardError => e
       warn "citron: #{e.full_message}"
-      error(res, 500, 'Inference failed', anthropic: anthropic)
+      error(res, 500, failure_message(e), anthropic: anthropic)
     end
 
     private
@@ -205,11 +205,11 @@ module Citron
     # 503 while a lost GPU could not be rebuilt; the next request tries again.
     def health(res)
       failure = @cache&.gpu_error
-      losses = @cache&.device_losses || 0
+      counts = {device_losses: @cache&.device_losses || 0, invalid_outputs: @cache&.invalid_outputs || 0}
       res.status = 503 if failure
       res.body = JSON.generate(failure ? {status: 'error', error: {message: failure, type: 'unavailable_error', code: 503},
-                                          device_losses: losses, model: @resident&.name}
-                                        : {status: 'ok', device_losses: losses, model: @resident&.name})
+                                          **counts, model: @resident&.name}
+                                        : {status: 'ok', **counts, model: @resident&.name})
     end
 
     # OpenAI's effort names onto Qwen 4's levels (off, low, high, xhigh).
@@ -282,6 +282,13 @@ module Citron
     end
 
     def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+    # What a client is told when generation fails. GPU faults (a lost device or unusable
+    # output) are named, since the server has already rebuilt and the request can be retried.
+    def failure_message(error)
+      return 'Inference failed' unless error.is_a?(Compute::DeviceLost)
+      "GPU fault during generation (#{error.message}); the server rebuilt its GPU state, retry the request"
+    end
 
     def error(res, status, message, code = nil, anthropic: false)
       res.status = status
@@ -378,7 +385,7 @@ module Citron
         # The client went away; the GPU request has unwound.
       rescue StandardError => e
         warn "citron: #{e.full_message}"
-        events&.error('Inference failed')
+        events&.error(failure_message(e))
       end
     end
 
@@ -412,7 +419,7 @@ module Citron
         # Closing the browser stream unwinds the active GPU request.
       rescue StandardError => e
         warn "citron: #{e.full_message}"
-        send_event.call(error: {type: 'server_error', message: 'Inference failed'})
+        send_event.call(error: {type: 'server_error', message: failure_message(e)})
         socket.write("data: [DONE]\n\n")
       end
     end

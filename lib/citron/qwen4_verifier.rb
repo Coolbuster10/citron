@@ -477,7 +477,13 @@ module Citron
       return unless head
       graph,_,arena = @active.last
       bytes = @candidates*8
-      ids.size.times.map { |i| arena[graph.output*4+i*bytes,bytes] }
+      rows = ids.size.times.map { |i| arena[graph.output*4+i*bytes,bytes] }
+      # Fault injection: CITRON_DEBUG_INVALID_OUTPUT=N corrupts the Nth head output of this process.
+      if (n = ENV['CITRON_DEBUG_INVALID_OUTPUT']) && (@@head_outputs = (defined?(@@head_outputs) ? @@head_outputs : 0) + 1) == n.to_i
+        rows[0] = [0xffffffff, Float::NAN].pack('L<e') + rows[0].byteslice(8..)
+      end
+      Compute.check_candidates(rows, @embedding.vocab_size, 'target')
+      rows
     end
   end
 end
