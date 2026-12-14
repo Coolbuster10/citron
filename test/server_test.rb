@@ -355,6 +355,72 @@ class ServerTest < Minitest::Test
     end
   end
 
+  # A tool call after a tool result, as Open WebUI's native function calling sends it: the
+  # model may call straight from its reasoning (no </think>), with an object argument and
+  # newlines or spaces between the tags. Every API must deliver a parsed call, not text.
+  TOOL_PIECES = ['<tool_call>', "\n<function=search_chats>\n<parameter=__labels>\n{\"running\": \"Searching\", \"completed\": \"Searched\"}\n</parameter>\n<parameter=query>\nLocal LLM essay\n</parameter>\n</function>\n",
+                 '</tool_call>', 'Let me search.', '</think>',
+                 ' <function=search_chats> <parameter=__labels> {"running": "Searching", "completed": "Searched"} </parameter> <parameter=query> Local LLM essay </parameter> </function> '].freeze
+  TOOL_CASES = {'call straight from reasoning' => [3,0,1,2], 'call after </think>, spaces' => [3,4,0,5,2],
+                'call after </think>, newlines' => [3,4,0,1,2]}.freeze
+
+  def tool_turn(api, stream, emitted)
+    @model.reasoning = 'high'
+    @model.tool_start, @model.tool_end, @model.end_thinking = 0, 2, 4
+    schema = {type: 'object', properties: {query: {type: 'string'}, __labels: {type: 'object'}}}
+    history = [{role: 'user', content: 'Find my essay.'}]
+    if api == :openai
+      tools = [{type: 'function', function: {name: 'search_chats', parameters: schema}}]
+      history += [{role: 'assistant', content: '', tool_calls: [{id: 'call_1', type: 'function', function: {name: 'search_chats', arguments: '{"query":"essay"}'}}]},
+                  {role: 'tool', tool_call_id: 'call_1', content: '[]'}]
+      status, body = request({messages: history, tools: tools, stream: stream}, pieces: TOOL_PIECES, emitted: emitted)
+      if stream
+        events = body.scan(/^data: (\{.*\})$/).flatten.map { |l| JSON.parse(l) }
+        deltas = events.map { |e| e.dig('choices',0,'delta') || {} }
+        calls = deltas.flat_map { |d| d['tool_calls'] || [] }.map { |c| [c.dig('function','name'), JSON.parse(c.dig('function','arguments'))] }
+        text = deltas.map { |d| d['content'].to_s + d['reasoning_content'].to_s }.join
+        finish = events.filter_map { |e| e.dig('choices',0,'finish_reason') }.last
+      else
+        message = JSON.parse(body).dig('choices',0,'message')
+        calls = (message['tool_calls'] || []).map { |c| [c.dig('function','name'), JSON.parse(c.dig('function','arguments'))] }
+        text = message['content'].to_s + message['reasoning_content'].to_s
+        finish = JSON.parse(body).dig('choices',0,'finish_reason')
+      end
+    else
+      tools = [{name: 'search_chats', input_schema: schema}]
+      history += [{role: 'assistant', content: [{type: 'tool_use', id: 'toolu_1', name: 'search_chats', input: {query: 'essay'}}]},
+                  {role: 'user', content: [{type: 'tool_result', tool_use_id: 'toolu_1', content: '[]'}]}]
+      status, body = request({model: 'test-model', max_tokens: 100, messages: history, tools: tools, stream: stream}, '/v1/messages',
+                             pieces: TOOL_PIECES, emitted: emitted)
+      if stream
+        events = body.scan(/^event: \w+\ndata: (\{.*\})$/).flatten.map { |l| JSON.parse(l) }
+        calls = events.select { |e| e.dig('content_block','type') == 'tool_use' }.map { |e| [e.dig('content_block','name'), nil] }
+        inputs = events.filter_map { |e| e.dig('delta','partial_json') }.map { |j| JSON.parse(j) }
+        calls = calls.zip(inputs).map { |(name,_),input| [name,input] }
+        text = events.map { |e| e.dig('delta','text').to_s + e.dig('delta','thinking').to_s }.join
+        finish = events.filter_map { |e| e.dig('delta','stop_reason') }.last
+      else
+        reply = JSON.parse(body)
+        calls = reply['content'].select { |b| b['type'] == 'tool_use' }.map { |b| [b['name'], b['input']] }
+        text = reply['content'].map { |b| b['text'].to_s + b['thinking'].to_s }.join
+        finish = reply['stop_reason']
+      end
+    end
+    [status, calls, text, finish]
+  end
+
+  TOOL_CASES.each do |name, emitted|
+    [[:openai, false], [:openai, true], [:anthropic, false], [:anthropic, true]].each do |api, stream|
+      define_method("test_tool_call_after_a_tool_result: #{name}, #{api}#{stream ? ' streaming' : ''}") do
+        status, calls, text, finish = capture_io { break tool_turn(api, stream, emitted) }
+        assert_equal 200, status
+        assert_equal [['search_chats', {'__labels' => {'running' => 'Searching', 'completed' => 'Searched'}, 'query' => 'Local LLM essay'}]], calls
+        refute_match(/tool_call|<function|<parameter/, text)
+        assert_equal(api == :openai ? 'tool_calls' : 'tool_use', finish)
+      end
+    end
+  end
+
   def test_rejects_bad_requests_before_streaming
     [{messages:[]},{messages:[{role:'user',content:7}]},{prompt:'x',max_tokens:0}].each do |data|
       status,body = request(data.merge(stream:true), data.key?(:prompt) ? '/v1/completions' : '/v1/chat/completions')

@@ -79,6 +79,8 @@ module Citron
         param = /\A<parameter=([^>\n]+)>\n?(.*?)\n?<\/parameter>\s*/m.match(rest)
         return unless param
         key, val = param.captures
+        # Spaces around a one-line value are layout ("<parameter=q> text </parameter>").
+        val = val.strip unless val.include?("\n")
         schema = properties[key]
         if schema.is_a?(Hash) && schema['type'] && schema['type'] != 'string'
           begin

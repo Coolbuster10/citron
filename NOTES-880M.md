@@ -124,6 +124,20 @@
   - Claude Code needs `ANTHROPIC_MODEL` (and `ANTHROPIC_SMALL_FAST_MODEL`) set to a served name with a
     config; its system prompt and tools are ~17.5K tokens, so give that model a context of 64K.
 
+## Tool calls straight from the reasoning (2026-12-14)
+
+- Open WebUI (native function calling, qwen4, effort high): after a tool result, the follow-up request
+  (2,543 tokens, 2,168 cached) generated only 64 tokens, the tool call itself, and the client got it as raw
+  `<tool_call>…</tool_call>` text. The prompt opens the reasoning (`<think>`), and the model called the tool
+  without writing `</think>`; the server recognized `<tool_call>` only after `</think>`, so the call went
+  out as reasoning text. The parser itself was fine: the exact body parses with newlines, spaces or no
+  whitespace between the tags, and with an object value (`__labels`).
+- Fix: `<tool_call>` ends the reasoning like `</think>`. Also, a one-line parameter value is stripped of
+  surrounding spaces (the spaced layout gave `" Local LLM essay "`); multi-line values keep their whitespace.
+- Tests: three layouts (call from reasoning; after `</think>` with spaces; with newlines), each after a tool
+  result with an object argument, through OpenAI chat and `/v1/messages`, streaming and not (12 cases).
+  At temperature 0 the live repro reasons first and calls correctly; the failure needs sampling.
+
 ## Prefill timing noise
 
 - Wall-clock prefill varies ±25% between identical runs; GPU time per batch varies ±5%. The difference is
