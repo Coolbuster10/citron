@@ -158,6 +158,9 @@
   The summary and code references for the 880M default no longer reproduce; `exact` does. Together with
   the verify_lanes=64 nondeterminism this suggests undefined behaviour in tile_matvec with 64 lanes
   (wave64), not reduction order. On ntfs3 its speed gain is gone (decode 32.5–33.3 vs exact 33.8 tok/s).
+- Open issue (2026-12-14): one temperature-0 run (Swift, 49K RFC prompt, default shapes) produced token id
+  0xFFFFFFFF (argmax over invalid logits) and crashed in `Vocab.eog?`; not reproduced in two reruns. The
+  machine had suspended/resumed ~30 min before. Generation should treat an invalid id as an error.
 - Pipelines with 64 lanes per row now require subgroup size 64 (`add_wave64_variant`): without a
   required size Vulkan may pick one per dispatch.
   - References: `test/reference-880m/base/*.txt` (880M default) and `test/reference-880m/base/exact/*.txt`

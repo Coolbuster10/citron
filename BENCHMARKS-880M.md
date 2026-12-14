@@ -296,3 +296,13 @@ Server prose, temperature 1.0 (same client, prompts and seeds as goal 0b), ntfs3
 |---|---:|---:|
 | drafter loaded (governor) | 31.38 tok/s | 29.28 tok/s |
 | no drafter | 32.39 tok/s | 30.04 tok/s |
+
+## 2026-12-14 — Swift and SC117 references on the default path
+
+After the user replaced the two `-00002-of-00002` ntfs-3g symlinks with real symlinks to the base n-gram table,
+`diagnostics/check-880m --model swift|sc117 --save`, then without `--save` (balanced profile): all four tests
+saved and reproduced for both models.
+
+One reproduction run (Swift, RFC prompt) failed once: greedy decoding returned token id 0xFFFFFFFF, i.e. the
+argmax found no valid logit (likely NaN). Two immediate reruns matched the saved reference. The laptop had
+suspended and resumed about 30 minutes earlier in the same session; no GPU reset was logged. Open issue.

@@ -2,27 +2,25 @@ Here's a complete solution with the parser, custom exceptions, and tests:
 
 ```ruby
 # http_parser.rb
-
-class HttpParseError < StandardError; end
-class MalformedRequestLineError < HttpParseError; end
-class MalformedHeaderError < HttpParseError; end
+class InvalidRequestError < StandardError; end
+class MalformedHeaderError < StandardError; end
 
 module HttpParser
-  # Parses an HTTP/1.1 request (request line + headers) from a String.
-  #
-  # Returns a Hash:
-  #   { method:, path:, version:, headers: { "Header-Name" => "value" } }
-  #
-  # Header names are normalized to Title-Case (e.g. "content-type" -> "Content-Type").
-  # Folded headers (obs-fold, continuation lines starting with SP/HTAB) are joined
-  # with a single space.
+  # Parses an HTTP/1.1 request line and headers from a String.
+  # Returns a Hash with :method, :path, :version, and :headers keys.
+  # Header names are normalized to lowercase. Folded headers are joined.
   def self.parse(input)
-    raise MalformedRequestLineError, "Input must be a String" unless input.is_a?(String)
+    raise InvalidRequestError, "Input must be a String" unless input.is_a?(String)
 
     lines = input.split(/\r?\n/)
-    raise MalformedRequestLineError, "Empty input" if lines.empty?
+    raise InvalidRequestError, "Empty input" if lines.empty?
 
+    # Parse request line
     request_line = lines.shift
-    method, path, version = parse_request_line(request_line)
+    method, path, version = request_line.split(' ', 3)
+    raise InvalidRequestError, "Malformed request line: #{request_line}" unless method && path && version
+    raise InvalidRequestError, "Unsupported HTTP version: #{version}" unless version.match?(/\AHTTP\/1\.[01]\z/)
 
-    headers
+    # Parse headers with folding support
+    headers = {}
+    current

@@ -1,34 +1,30 @@
-Here's a complete solution with a robust parser and minitest suite.
+Here's a complete solution with the parser, custom exceptions, and minitest suite.
 
-## Implementation
+### Implementation
 
 ```ruby
-# frozen_string_literal: true
+# http_parser.rb
 
-require 'strscan'
+class HttpParseError < StandardError; end
+class MalformedRequestLineError < HttpParseError; end
+class MalformedHeaderError < HttpParseError; end
 
-# Raised for any malformed HTTP/1.1 input.
-class HTTPRequestParseError < StandardError; end
+module HttpParser
+  # Parses an HTTP/1.1 request (request line + headers) from a String.
+  #
+  # @param raw [String] The raw HTTP message
+  # @return [Hash] { method:, path:, version:, headers: { name => value } }
+  def self.parse(raw)
+    raise ArgumentError, "Input must be a String" unless raw.is_a?(String)
 
-# Parses an HTTP/1.1 request line and headers from a raw String.
-#
-# Returns a Hash:
-#   {
-#     method: String,
-#     path:   String,
-#     version: String,
-#     headers: { "Header-Name" => "value" }  # keys are title-cased
-#   }
-#
-# Handles:
-#   - Folded (multi-line) header values per RFC 7230 §3.2.3
-#   - Bare LF and CRLF line endings
-#   - Optional leading blank lines (common in practice)
-#
-# Raises HTTPRequestParseError with a descriptive message on invalid input.
-def parse_http_request(raw)
-  raise HTTPRequestParseError, "input must be a String, got #{raw.class}" unless raw.is_a?(String)
+    # Split headers from body on the first blank line (CRLF CRLF or LF LF)
+    parts = raw.split(/\r?\n\r?\n/, 2)
+    header_section = parts[0] || ""
 
-  scanner = StringScanner.new(raw)
+    lines = header_section.split(/\r?\n/)
+    raise MalformedRequestLineError, "Empty request" if lines.empty?
 
-  # Skip optional
+    request_line = lines.shift.strip
+    method, path, version = parse_request_line(request_line)
+
+    headers
