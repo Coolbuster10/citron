@@ -252,3 +252,47 @@ delta_tokens 256; verification 32 lanes (`verify_lanes=64` made DFlash2 output v
 
 `diagnostics/check-880m`: base (default and exact), Swift and SC117 all match; DFlash2 references
 re-saved for all three models and reproduced twice each.
+
+## 2026-12-14 — models drive on ntfs3 (was ntfs-3g)
+
+Commit `66c0d46` plus no code change; clean rebuild; balanced profile; after a reboot. The models partition
+is now mounted with the ntfs3 kernel driver. Same commands as the sections above.
+
+| Test | ntfs-3g | ntfs3 |
+|---|---:|---:|
+| RFC 9113 prefill (49,298 tokens, no cap), cold (table evicted) | 327 tok/s (n-gram reads always cold) | 497 / 471 tok/s |
+| RFC prefill, warm (table pages cached by the previous run) | — (ntfs-3g dropped the cache) | 487 / 496 tok/s |
+| Time waiting for n-gram rows during that prefill | up to 15 s with prefetch (42–65 s without) | 1.8 s cold, 0.1 s warm |
+| DFlash2, summary prompt, temperature 0 | 58.7 tok/s | 66.8 / 66.9 tok/s (output = reference) |
+| DFlash2 round: host time outside GPU calls | 12.4 ms of 77.6 (16%), 11.3 ms n-gram rows | 2.3 ms of 66.6 (3.5%), 1.4 ms n-gram rows |
+| DFlash2 round, temperature 1.0 | 14.8 ms of 85.9 outside GPU | 2.6 ms of 72.6 outside GPU (60.7 tok/s) |
+| Decode, summary prompt, 880M default (64 lanes) | 31.1 tok/s | 32.5 / 33.3 tok/s |
+| Decode, summary prompt, `CITRON_TUNE=exact` | ~30.4 tok/s (−2.3%) | 33.8 / 33.8 tok/s |
+| Decode, code prompt, default / exact | 30.7 / — tok/s | 33.7, 33.3 / 27.5, 32.6 tok/s |
+
+All RFC outputs match `test/reference-880m/base/rfc.txt`; `exact` decode outputs match the upstream
+references. Prefill is now at the GPU-bound rate measured earlier (483 tok/s for 2048-token batches;
+4096-token pacer batches are a little faster). Ruby-side work in a DFlash2 round stays ~1%.
+
+**Reproducibility problem:** after the reboot, the 880M default (64-lane decode) produces different
+temperature-0 text for the summary and code prompts than the references saved yesterday with the same
+commit, build, Mesa and kernel (summary: token 19 now " on" instead of " (~"). It is stable within a boot
+(three runs identical) and `exact` reproduces upstream across boots. See NOTES-880M.md.
+
+## 2026-12-14 — 880M default back to upstream kernel shapes; prose on ntfs3
+
+`lib/citron/tuning.rb`: the 880M entry is now only `delta_tokens: 256` (bit-identical); 64 lanes per row is an
+unsupported opt-in. `diagnostics/check-880m`, balanced profile:
+
+- base: references re-saved from the default path, reproduced; they are byte-identical to the upstream
+  (`exact`) references for all four tests; `--exact` passes.
+- Swift and SC117: not run. Their `-00002-of-00002` n-gram files are ntfs-3g "Interix" symlinks (`IntxLNK`),
+  which the ntfs3 driver shows as 228-byte regular files, so the models cannot load. Their references are
+  still yesterday's (64-lane default) and must be re-saved once the links are replaced.
+
+Server prose, temperature 1.0 (same client, prompts and seeds as goal 0b), ntfs3:
+
+| Server | Prose | ntfs-3g |
+|---|---:|---:|
+| drafter loaded (governor) | 31.38 tok/s | 29.28 tok/s |
+| no drafter | 32.39 tok/s | 30.04 tok/s |

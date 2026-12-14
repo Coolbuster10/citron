@@ -142,7 +142,8 @@
   Re-run all three after the ntfs3 switch and on Linux 7.4 (AMD PerfOpt).
 - Kept: `delta_tokens: 256` for the 880M. A DeltaNet prefill scan longer than ~1024 tokens stops fitting
   the caches (2048 tokens: 2.2x the per-token cost of 1024); split scans are bit-identical.
-- 880M default since 2026-12-14 (user's decision): 64 lanes per row in the decode matrix-vector kernel,
+- 880M default from 2026-12-14 morning to evening (reverted, see the open issue below; the default is now
+  upstream's shapes plus delta_tokens 256): 64 lanes per row in the decode matrix-vector kernel,
   wave64 required (+2.3% decode). The reduction order changes, so temperature-0 output differs from
   upstream wherever two tokens are nearly tied. First differing output token (re-tokenized outputs):
   summary prompt token 19 (upstream " on", 880M " (~"); DFlash2 summary token 58 (" via" vs " with");
@@ -152,6 +153,11 @@
   `exact`, are deterministic. Cause not found (the compact-format loaders index by block, no shuffles).
   It is not in the 880M default; its "+2.3% DFlash2" was measured on that faulty path. The first
   880M references saved DFlash2 outputs of it; they were re-saved and reproduce (3 models, twice each).
+- Open issue (2026-12-14): the 64-lane decode kernel's temperature-0 output changes across reboots
+  (stable within a boot; same commit, clean rebuild with byte-identical SPIR-V, same Mesa 26.3.2 and kernel).
+  The summary and code references for the 880M default no longer reproduce; `exact` does. Together with
+  the verify_lanes=64 nondeterminism this suggests undefined behaviour in tile_matvec with 64 lanes
+  (wave64), not reduction order. On ntfs3 its speed gain is gone (decode 32.5–33.3 vs exact 33.8 tok/s).
 - Pipelines with 64 lanes per row now require subgroup size 64 (`add_wave64_variant`): without a
   required size Vulkan may pick one per dispatch.
   - References: `test/reference-880m/base/*.txt` (880M default) and `test/reference-880m/base/exact/*.txt`

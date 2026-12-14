@@ -24,7 +24,7 @@ branch**: their GPU-specific behaviour is meant to stay upstream's (see "What ch
   vision encoder on the CPU, with Qwen 4's multi-section RoPE positions.
 - **Several models in one server** (`--config`), one resident at a time, swapped on request.
 - **Prefill speed on the iGPU**: n-gram rows are prefetched while the GPU works; long DeltaNet scans
-  are split; the decode matrix-vector kernel uses 64 lanes per row.
+  are split.
 - **APIs**: a per-request log line, reasoning effort per request, streaming tool calls, and the
   Anthropic Messages API (`/v1/messages`), usable by Claude Code.
 
@@ -133,11 +133,12 @@ no GPU memory. `/props` and `/v1/models` report vision support.
 - **All GPUs**: device-loss recovery, the server features, n-gram prefetch, and the extra prompt
   schedules recorded in each graph (unused on discrete GPUs).
 - **Integrated GPUs** (Vulkan device type): per-layer-group prompt jobs and the prefill pacer.
-- **Radeon 880M/890M** (`lib/citron/tuning.rb`): 64 lanes per row in the decode matrix-vector kernel
-  (wave64) and 256-token DeltaNet prefill scans. The 64-lane kernel changes the summation order, so
-  temperature-0 text differs from upstream at near-ties; `CITRON_TUNE=exact` restores upstream output
-  bit for bit. (64 lanes in DFlash2 verification, `verify_lanes=64`, is faster but not deterministic:
-  do not use it.)
+- **Radeon 880M/890M** (`lib/citron/tuning.rb`): 256-token DeltaNet prefill scans, bit-identical to
+  upstream. Temperature-0 output matches upstream; `CITRON_TUNE=exact` also drops the scan split.
+- **Unsupported opt-in**: 64 lanes per row in the matrix-vector kernels
+  (`CITRON_TUNE=matvec_wave=64,matvec_lanes=64`, `verify_lanes=64`). Its temperature-0 output is not
+  reproducible (it changed across reboots; with verification, between runs) and on ntfs3 it is no
+  faster. Do not use it for anything you need to repeat.
 
 ## Checks and tuning
 
@@ -158,16 +159,18 @@ Details and methods in [BENCHMARKS-880M.md](BENCHMARKS-880M.md), design notes in
 
 | Test | APU port before this work | This branch |
 |---|---:|---:|
-| Decode, summary prompt (256 tokens) | 31.2 tok/s | 31.1 tok/s |
-| DFlash2 decode, summary prompt | 54.1 tok/s | 58.7 tok/s |
-| Prefill, 49K-token RFC prompt, no batch cap | GPU reset (257 tok/s with a 256 cap) | 327 tok/s wall, 483 tok/s GPU-bound |
-| Server, prose at temperature 1.0, drafter loaded | 21.7 tok/s | 29.3 tok/s (30.0 without drafter) |
+| Decode, summary prompt (256 tokens) | 31.2 tok/s | 33.8 tok/s (same output as upstream) |
+| DFlash2 decode, summary prompt | 54.1 tok/s | 66.9 tok/s |
+| Prefill, 49K-token RFC prompt, no batch cap | GPU reset (257 tok/s with a 256 cap) | 471–497 tok/s |
+| Server, prose at temperature 1.0, drafter loaded | 21.7 tok/s | 31.4 tok/s (32.4 without drafter) |
 | Image encode, 640×488 (CPU) | — | 1.3 s |
 | Model swap in one server | — | 10–18 s |
 | Claude Code, prefill of later turns | — | under 1 s (whole conversation cached) |
 
-Decode is close to the memory bandwidth (dense weights at ~79 of ~90 GB/s); wall-clock prefill varies
-±10–15% between runs with the n-gram table on a slow filesystem.
+Models on an NTFS partition mounted with the ntfs3 kernel driver; with ntfs-3g (FUSE) prefill was about a
+third slower and DFlash2 about 12% slower, because ntfs-3g drops the n-gram table's page cache whenever a
+process opens it. Keep the n-gram table on a filesystem with a kernel driver. Decode is close to the memory
+bandwidth (dense weights at ~79 of ~90 GB/s).
 
 For comparison, llama.cpp (Vulkan, UD-IQ4_XS) on the same laptop: about 25 tok/s decode, 440 tok/s
 prefill at pp4096.
