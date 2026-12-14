@@ -1,0 +1,25 @@
+{
+  "models_dir": "/path/to/models",
+  "idle_unload_minutes": 0,
+  "models": [
+    {
+      "name": "qwen4",
+      "aliases": [
+        "qwen4-base"
+      ],
+      "model": "Qwen4-GSQ/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+      "draft": "DFlash/Qwen4-35B-A3B-DFlash2-Q8_0.gguf",
+      "mmproj": "Qwen4-GSQ/mmproj-Qwen4-35B-A3B-BF16.gguf",
+      "reasoning": "high",
+      "context_size": 32768
+    },
+    {
+      "name": "qwen4-variant",
+      "model": "Variant-Qwen4-GSQ/Variant-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+      "ngram": "Qwen4-GSQ/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf",
+      "draft": "DFlash/Qwen4-35B-A3B-DFlash2-Q8_0.gguf",
+      "reasoning": "xhigh",
+      "context_size": 32768
+    }
+  ]
+}

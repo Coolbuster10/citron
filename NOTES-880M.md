@@ -83,6 +83,21 @@
   first-token comparisons are not decisive. Teacher forcing llama.cpp's answer through Citron
   (`audit_logits` per step) is; see BENCHMARKS-880M.md.
 
+## Several models (goal 2)
+
+- `ServedModel` (one per config entry) lives for the whole process: files, request defaults, tokenizer,
+  vision encoder object, DFlash2 governor. The server keeps at most one `PromptCache` (the GPU state).
+  Tokenizers stay open (small), so request validation and tokenization stay outside the request lock.
+- Swap = under the request lock: close the PromptCache (frees every Vulkan context), close the vision
+  encoder (its images go with it), build the new cache and `prepare` it (bind = load weights) before
+  generating, so the logged time is the whole swap. Requests queue behind a swap (Mutex, FIFO).
+- The prefill pacer is shared by all models (same architecture, same GPU); the governor is per model.
+- Idle unload: a thread checks every 30 s under the request lock.
+- Not done: keeping the drafter resident across swaps. Its Vulkan context is a child of the target's device
+  and binds the target's feature taps and output head, so it cannot outlive the target without reworking
+  device ownership; the output heads of fine-tunes may differ, so the same drafter file is not enough for
+  compatibility. Reloading it is ~0.5 GiB of ~13.5 GiB, about 4% of a swap.
+
 ## Prefill timing noise
 
 - Wall-clock prefill varies ±25% between identical runs; GPU time per batch varies ±5%. The difference is

@@ -10,8 +10,10 @@ module Citron
     attr_reader :cached_tokens, :device_losses, :gpu_error
 
     # images: a Vision::Encoder whose rows the prompt ids may contain (negative ids).
-    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192, images: nil)
-      @images = images
+    # governor and pacer may be shared with earlier caches (per model, per server).
+    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192, images: nil,
+                   ngram: nil, governor: nil, pacer: nil)
+      @images, @ngram = images, ngram
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
       @session_limit, @budget = sessions, ram_mib*1024**2
@@ -19,8 +21,8 @@ module Citron
       @checkpoints = {}
       @model, @vocab, @capacity, @draft, @gpu_index = model, vocab, capacity, draft, gpu_index
       @device_losses = 0
-      @pacer = PrefillPacer.new
-      @governor = DFlash2::Governor.new if draft
+      @pacer = pacer || PrefillPacer.new
+      @governor = governor || (DFlash2::Governor.new if draft)
     end
 
     def close
@@ -140,6 +142,11 @@ module Citron
       raise
     end
 
+    # Load the GPU state a generation with these settings needs, ahead of it.
+    def prepare(sampling, ids)
+      bind(sampling.for_generation(@vocab, ids), ids.size-1)
+    end
+
     private
 
     def bind(sampling,prompt_tokens)
@@ -154,7 +161,7 @@ module Citron
       draft = DraftGraph.new(@draft,8,target:@model) if @draft
       Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
                          taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
-                         lifetime:@lifetime,prompt_tokens:prompt_tokens) do |target|
+                         lifetime:@lifetime,prompt_tokens:prompt_tokens,ngram:@ngram) do |target|
         @target = target
         draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }
       end

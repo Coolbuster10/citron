@@ -61,8 +61,13 @@ module Citron
       # The embedding of one image row.
       def row(id) = image(id).rows.byteslice(Vision.index(id)*@width*4,@width*4)
 
+      # Free the encoder and the encoded images; the next image loads it again.
       def close
-        @lock.synchronize { Vision.native_close(@context) if @context; @context = nil }
+        @lock.synchronize do
+          Vision.native_close(@context) if @context
+          @context = nil
+          @images.clear
+        end
       end
 
       private

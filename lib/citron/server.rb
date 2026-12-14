@@ -4,7 +4,7 @@ require 'webrick'
 require_relative '../citron'
 require_relative 'chat'
 require_relative 'prompt_cache'
-require_relative 'vision'
+require_relative 'served_model'
 
 module Citron
   class Server
@@ -86,29 +86,32 @@ module Citron
       app&.close
     end
 
-    def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192, mmproj: nil,
-                   reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
-      @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
+    # One --model (path), or several from a --config file (config) of which one is
+    # resident at a time: a request naming another one unloads the current one first.
+    def initialize(path = nil, config: nil, context_size: ServedModel::DEFAULT_CONTEXT, draft: nil, mmproj: nil,
+                   reasoning: Sampling::DEFAULT_EFFORT, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4,
+                   cache_ram: 8192, seed: nil, max_output_tokens: nil, **sampling_options)
+      @seed, @max_output_tokens = seed, max_output_tokens
       @sampling_options = sampling_options
-      @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
-      @model = GGUF.new(path)
-      @capacity = context_size
-      Generation.validate_model(@model, @capacity)
-      @name = ENV['CITRON_MODEL_ID'] || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))  # APU port: stable id
-      @draft, @gpu_index = draft, gpu_index
-      @vocab = Vocab.open(path)
-      @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
-      @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
-      @vision = Vision::Encoder.new(mmproj,@vocab,@model.metadata.fetch('qwen4exp.embedding_length')) if mmproj
-      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,images:@vision)
+      @cache_options = {looped: looped, langfix: langfix, gpu_index: gpu_index, sessions: cache_sessions, ram_mib: cache_ram}
+      @pacer = PrefillPacer.new
       @slot = Mutex.new
       @created = Time.now.to_i
+      if config
+        @models, @idle_minutes = ServedModel.config(config)
+        @strict = true
+        start_idle_unload if @idle_minutes.positive?
+      else
+        @models = [ServedModel.new(path: path, draft: draft, mmproj: mmproj, reasoning: reasoning, context_size: context_size)]
+        @strict = false
+        build_cache(@models.first)   # as before: the GPU state itself loads on the first request
+      end
     end
 
     def close
-      @cache.close
-      @vision&.close
-      Vocab.close(@vocab)
+      @idle&.kill
+      @cache&.close
+      @models.each(&:close)
     end
 
     def http(host, port, ui)
@@ -125,23 +128,22 @@ module Citron
       res['Content-Type'] = 'application/json'
       route = req.path
       method = req.request_method
-      model = {id: @name, object: 'model', created: @created, owned_by: 'citron',
-               capabilities: @vision ? %w[completion multimodal] : %w[completion]}
+      listed = @models.flat_map { |m| m.names.map { |n| model_object(m, n) } }
       result = case route
                when '/health' then return health(res)
                when '/props' then properties
                when '/tools' then []
-               when '/slots' then [{id: 0, is_processing: @slot.locked?, n_ctx: @capacity}]
-               when '/v1/models' then {object: 'list', data: [model]}
-               when "/v1/models/#{@name}" then model
+               when '/slots' then [{id: 0, is_processing: @slot.locked?, n_ctx: shown.capacity}]
+               when '/v1/models' then {object: 'list', data: listed}
+               when %r{\A/v1/models/(.+)\z}
+                 listed.find { |m| m[:id] == $1 } or return error(res, 404, 'Unknown model', 'model_not_found')
                when '/v1/chat/completions', '/v1/completions'
                  return error(res, 405, 'Use POST') unless method == 'POST'
                  return error(res, 415, 'Expected application/json') unless req['content-type'].to_s.split(';').first == 'application/json'
                  data = JSON.parse(req.body.to_s)
                  raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
-                 # APU port: one model per server, like llama-server, so any requested name is served
-                 return error(res, 404, 'Unknown model', 'model_not_found') if ENV['CITRON_STRICT_MODEL'] && data['model'] && data['model'] != @name
-                 return completion(res, data, route == '/v1/chat/completions', req['x-conversation-id'])
+                 model = resolve(data['model']) or return error(res, 404, 'Unknown model', 'model_not_found')
+                 return completion(res, model, data, route == '/v1/chat/completions', req['x-conversation-id'])
                else return error(res, 404, 'Unknown endpoint')
                end
       return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
@@ -157,32 +159,102 @@ module Citron
 
     private
 
+    # In single-model mode any name is served (like llama-server) unless CITRON_STRICT_MODEL
+    # is set. With a config, unknown names are refused and no name means the resident model.
+    def resolve(name)
+      model = @models.first unless @strict
+      return model if model && !(ENV['CITRON_STRICT_MODEL'] && name && name != model.name)
+      return @resident || @models.first if @strict && (name.nil? || name == '')
+      @models.find { |m| m.names.include?(name) } if @strict
+    end
+
+    # The resident model, else the first: what /props and /slots describe.
+    def shown = @resident || @models.first
+
+    def model_object(model, id)
+      {id: id, object: 'model', created: @created, owned_by: 'citron',
+       capabilities: model.vision ? %w[completion multimodal] : %w[completion]}
+    end
+
+    def defaults(model) = Sampling.new(reasoning: model.reasoning, draft: model.draft, **@sampling_options)
+
     def properties
-      {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
-       modalities: {vision: !@vision.nil?, audio: false, video: false},
-       chat_template: @model.metadata['tokenizer.chat_template'],
+      model = shown
+      defaults = defaults(model)
+      {role: 'model', model_alias: model.name, model_path: File.basename(model.path), total_slots: 1,
+       loaded_model: @resident&.name, models: @models.map(&:name),
+       modalities: {vision: !model.vision.nil?, audio: false, video: false},
+       chat_template: model.gguf.metadata['tokenizer.chat_template'],
        chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
-       default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed,
-         n_predict: @max_output_tokens || -1, temperature: @defaults.temperature, reasoning_temperature: @defaults.reasoning_temperature,
-         top_k: @defaults.top_k, top_p: @defaults.top_p, min_p: @defaults.min_p,
-         presence_penalty: @defaults.presence_penalty, repeat_penalty: @defaults.repetition_penalty}}}
+       default_generation_settings: {n_ctx: model.capacity, params: {reasoning_effort: model.reasoning, seed: @seed || model.seed,
+         n_predict: @max_output_tokens || -1, temperature: defaults.temperature, reasoning_temperature: defaults.reasoning_temperature,
+         top_k: defaults.top_k, top_p: defaults.top_p, min_p: defaults.min_p,
+         presence_penalty: defaults.presence_penalty, repeat_penalty: defaults.repetition_penalty}}}
     end
 
     # 503 while a lost GPU could not be rebuilt; the next request tries again.
     def health(res)
-      failure = @cache.gpu_error
+      failure = @cache&.gpu_error
+      losses = @cache&.device_losses || 0
       res.status = 503 if failure
       res.body = JSON.generate(failure ? {status: 'error', error: {message: failure, type: 'unavailable_error', code: 503},
-                                          device_losses: @cache.device_losses}
-                                        : {status: 'ok', device_losses: @cache.device_losses})
+                                          device_losses: losses, model: @resident&.name}
+                                        : {status: 'ok', device_losses: losses, model: @resident&.name})
     end
+
+    def build_cache(model)
+      @cache = PromptCache.new(model.gguf, model.vocab, model.capacity, draft: model.draft, images: model.vision,
+                               ngram: model.ngram, governor: model.governor, pacer: @pacer, **@cache_options)
+      @resident = model
+    end
+
+    # Under @slot: make model resident, unloading the current one, and load its GPU
+    # state now so that the logged time covers the whole swap.
+    def activate(model, sampling, ids)
+      @last_used = clock
+      return if @resident.equal?(model)
+      previous = @resident
+      started = clock
+      unload
+      build_cache(model)
+      begin
+        @cache.prepare(sampling, ids)
+      rescue StandardError
+        unload
+        raise
+      end
+      warn format('citron: %s in %.1f s', previous ? "swapped #{previous.name} -> #{model.name}" : "loaded #{model.name}", clock-started)
+    end
+
+    def unload
+      return unless @resident
+      @cache.close
+      @resident.release
+      @cache = @resident = nil
+    end
+
+    def start_idle_unload
+      @idle = Thread.new do
+        loop do
+          sleep 30
+          @slot.synchronize do
+            next unless @resident && clock-@last_used >= @idle_minutes*60
+            name = @resident.name
+            unload
+            warn "citron: unloaded #{name} after #{@idle_minutes} idle minutes"
+          end
+        end
+      end
+    end
+
+    def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
     def error(res, status, message, code = nil)
       res.status = status
       res.body = JSON.generate(error: {message: message, type: status == 500 ? 'server_error' : 'invalid_request_error', code: code})
     end
 
-    def completion(res, data, chat, conversation_id)
+    def completion(res, model, data, chat, conversation_id)
       raise ArgumentError, 'only one choice is supported' unless data.fetch('n',1) == 1
       if data['logprobs'] || (data['logit_bias'] && data['logit_bias'] != {}) || data['echo'] || data['suffix']
         raise ArgumentError, 'log probabilities, logit bias, echo and suffix are unsupported'
@@ -203,23 +275,23 @@ module Citron
       if chat
         kwargs = data.fetch('chat_template_kwargs', {})
         raise ArgumentError, 'expected a chat_template_kwargs object' unless kwargs.is_a?(Hash)
-        effort = @reasoning
+        effort = model.reasoning
         effort = kwargs['enable_thinking'] ? 'high' : 'off' if kwargs.key?('enable_thinking')
         effort = data['reasoning_effort'] if data['reasoning_effort']
       end
-      sampling = Sampling.new(reasoning: effort, draft: @draft, **@sampling_options.merge(options))
-      conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), vision: !@vision.nil?) if chat
+      sampling = Sampling.new(reasoning: effort, draft: model.draft, **@sampling_options.merge(options))
+      conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), vision: !model.vision.nil?) if chat
       text = chat ? conversation.prompt(sampling) : data['prompt']
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
-      ids = conversation && !conversation.images.empty? ? @vision.tokens(text, conversation.images) : Vocab.tokens(@vocab, text)
-      room = @capacity - ids.length
-      raise ArgumentError, "prompt has #{ids.length} tokens with a context size of #{@capacity}" unless room.positive?
+      ids = conversation && !conversation.images.empty? ? model.vision.tokens(text, conversation.images) : Vocab.tokens(model.vocab, text)
+      room = model.capacity - ids.length
+      raise ArgumentError, "prompt has #{ids.length} tokens with a context size of #{model.capacity}" unless room.positive?
       pre_encode = data['n_predict'] == 0 && !data.key?('max_tokens') && !data.key?('max_completion_tokens')
       limit = data.fetch('max_completion_tokens') { data.fetch('max_tokens') { data.fetch('n_predict', @max_output_tokens || room) } }
       limit = room if limit == -1 && !data.key?('max_completion_tokens')
       raise ArgumentError, 'expected a positive integer token limit' unless pre_encode || (limit.is_a?(Integer) && limit.positive?)
       limit = [room, limit].min
-      seed = data.fetch('seed', @seed)
+      seed = data.fetch('seed', @seed || model.seed)
       raise ArgumentError, 'seed must be an integer' unless seed.is_a?(Integer)
       stops = data['stop'] || []
       stops = [stops] if stops.is_a?(String)
@@ -227,7 +299,7 @@ module Citron
       stream_options = data.fetch('stream_options', {})
       raise ArgumentError, 'expected an object for stream_options' unless stream_options.is_a?(Hash)
 
-      base = {id: "#{chat ? 'chatcmpl' : 'cmpl'}-#{SecureRandom.hex(12)}", model: @name, created: Time.now.to_i,
+      base = {id: "#{chat ? 'chatcmpl' : 'cmpl'}-#{SecureRandom.hex(12)}", model: model.name, created: Time.now.to_i,
               object: chat ? (stream ? 'chat.completion.chunk' : 'chat.completion') : 'text_completion'}
       cache_key = data.fetch('prompt_cache_key',conversation_id)
       raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
@@ -236,7 +308,9 @@ module Citron
       timings = Timings.new
       generate = proc do |&emit|
         @slot.synchronize do
-          reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
+          activate(model, sampling, ids)
+          reason, usage = run_completion(model, timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
+          @last_used = clock
           stats = timings.to_h
           warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
                       base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
@@ -291,7 +365,7 @@ module Citron
       res.body = JSON.generate(base.merge(choices: [choice.merge(index: 0, finish_reason: reason)], usage: usage, timings: stats))
     end
 
-    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key)
+    def run_completion(model, timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key)
       field = thinking ? :reasoning_content : :content
       emit = proc { |s| yield field,s }
       output = Output.new(stops, &emit)
@@ -300,7 +374,7 @@ module Citron
       reason = catch(:stop) do
         @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings) do |id|
           timings.record_token
-          if call_bytes && id == @tool_end
+          if call_bytes && id == model.tool_end
             body = call_bytes.force_encoding('UTF-8').scrub
             if (call = conversation.parse_call(body))
               yield :tool_calls, [call.merge(index: calls)]
@@ -310,18 +384,18 @@ module Citron
             end
             call_bytes = nil
           elsif call_bytes
-            call_bytes << Vocab.piece(@vocab,id)
-          elsif id == @tool_start && !thinking && conversation && !conversation.tools.empty?
+            call_bytes << Vocab.piece(model.vocab,id)
+          elsif id == model.tool_start && !thinking && conversation && !conversation.tools.empty?
             output.finish
             output = Output.new(stops, &emit)
             call_bytes = +''.b
-          elsif thinking && id == @end_thinking
+          elsif thinking && id == model.end_thinking
             output.finish
             field = :content
             thinking = false
             output = Output.new(stops, &emit)
           else
-            throw :stop, 'stop' unless output.write(Vocab.piece(@vocab,id))
+            throw :stop, 'stop' unless output.write(Vocab.piece(model.vocab,id))
           end
         end
         throw :stop, 'stop' if call_bytes && !output.write('<tool_call>'.b + call_bytes)

@@ -1,5 +1,6 @@
 require 'minitest/autorun'
 require 'stringio'
+require 'tmpdir'
 require_relative '../lib/citron/server'
 
 class ServerTest < Minitest::Test
@@ -12,11 +13,23 @@ class ServerTest < Minitest::Test
     end
   end
 
+  Model = Struct.new(:name, :aliases, :reasoning, :draft, :capacity, :vocab, :vision, :seed, :tool_start, :tool_end,
+                     :end_thinking, :path, :gguf, :governor, :ngram) do
+    def names = [name, *aliases]
+    def release; end
+  end
+
+  def model(name, aliases: [], draft: nil)
+    Model.new(name, aliases, 'off', draft, 128, :vocab, nil, 1, nil, nil, nil, "#{name}.gguf",
+              Struct.new(:metadata).new({}), draft && Object.new)
+  end
+
   def setup
     @server = Citron::Server.allocate
-    @server.instance_variable_set(:@capacity, 128)
-    @server.instance_variable_set(:@name, 'test-model')
-    @server.instance_variable_set(:@reasoning, 'off')
+    @model = model('test-model')
+    @server.instance_variable_set(:@models, [@model])
+    @server.instance_variable_set(:@resident, @model)
+    @server.instance_variable_set(:@strict, false)
     @server.instance_variable_set(:@seed, 1)
     @server.instance_variable_set(:@sampling_options, {})
     @server.instance_variable_set(:@slot, Mutex.new)
@@ -50,7 +63,7 @@ class ServerTest < Minitest::Test
   end
 
   def test_request_overrides_server_defaults_for_one_turn
-    @server.instance_variable_set(:@reasoning, 'low')
+    @model.reasoning = 'low'
     @server.instance_variable_set(:@sampling_options, {temperature: 0.6, min_p: 0.1})
     @server.instance_variable_set(:@seed, 23)
     @server.instance_variable_set(:@max_output_tokens, 12)
@@ -135,8 +148,7 @@ class ServerTest < Minitest::Test
   end
 
   def test_streamed_tool_call_uses_openai_delta
-    @server.instance_variable_set(:@tool_start, 0)
-    @server.instance_variable_set(:@tool_end, 2)
+    @model.tool_start, @model.tool_end = 0, 2
     data = {messages:[{role:'user',content:'Look it up.'}], stream:true,
             tools:[{type:'function',function:{name:'lookup'}}]}
     status, body = request(data, pieces:['',"<function=lookup>\n</function>",''])
@@ -167,10 +179,65 @@ class ServerTest < Minitest::Test
       @server.handle(Request.new('/health','GET',''),res)
       [res.status,JSON.parse(res.body)]
     end
-    assert_equal [200,{'status'=>'ok','device_losses'=>1}],get.call
+    assert_equal [200,{'status'=>'ok','device_losses'=>1,'model'=>'test-model'}],get.call
     error = 'GPU device lost and the rebuild failed: Vulkan returned -3'
     status,body = get.call
     assert_equal [503,'error',error],[status,body['status'],body.dig('error','message')]
+  end
+
+  # With a config: names and aliases route, unknown names are refused, and a request
+  # for another model unloads the resident one before loading it.
+  def test_config_routes_names_and_swaps_one_resident_model
+    a, b = model('qwen4', aliases: ['base'], draft: 'd.gguf'), model('qwen4-swift', draft: 'd.gguf')
+    @server.instance_variable_set(:@models, [a, b])
+    @server.instance_variable_set(:@strict, true)
+    @server.instance_variable_set(:@cache_options, {})
+    @server.instance_variable_set(:@resident, nil)   # a config server starts with nothing loaded
+    @server.instance_variable_set(:@cache, nil)
+    events = []
+    built = lambda do |_gguf, _vocab, _capacity, governor:, **|
+      cache = Struct.new(:cached_tokens).new(0)
+      cache.define_singleton_method(:prepare) { |*| events << [:load, governor] }
+      cache.define_singleton_method(:close) { events << :close }
+      cache.define_singleton_method(:gpu_error) { nil }
+      cache.define_singleton_method(:device_losses) { 0 }
+      cache.define_singleton_method(:generate) { |_ids, _limit, timings:, **| timings.start_prompt(1,0); timings.finish_prompt }
+      cache
+    end
+    get = ->(path) { res = Response.new(200); @server.handle(Request.new(path,'GET',''),res); [res.status, JSON.parse(res.body)] }
+    assert_equal %w[qwen4 base qwen4-swift], get.('/v1/models')[1]['data'].map { |m| m['id'] }
+    assert_equal 200, get.('/v1/models/base')[0]
+    assert_equal 404, get.('/v1/models/absent')[0]
+    Citron::PromptCache.stub(:new, built) do
+      capture_io do
+        assert_equal 404, request({model:'absent',prompt:'x'},'/v1/completions')[0]
+        assert_equal 200, request({model:'qwen4-swift',prompt:'x'},'/v1/completions')[0]
+        assert_equal 200, request({model:'base',prompt:'x'},'/v1/completions')[0]
+        assert_equal 200, request({prompt:'x'},'/v1/completions')[0]   # no name: the resident model
+      end
+    end
+    assert_equal [[:load, b.governor], :close, [:load, a.governor]], events
+    assert_equal 'qwen4', get.('/health')[1]['model']
+  end
+
+  def test_config_file_resolves_paths_and_rejects_mistakes
+    Dir.mktmpdir do |dir|
+      file = File.join(dir, 'models.json')
+      write = ->(data) { File.write(file, JSON.generate(data)) }
+      made = []
+      Citron::ServedModel.stub(:new, ->(**args) { made << args; model(args[:name], aliases: args[:aliases]) }) do
+        write.({models_dir: 'm', idle_unload_minutes: 5, models: [{name: 'a', model: 'a.gguf', draft: '/d.gguf', aliases: ['x']}]})
+        models, idle = Citron::ServedModel.config(file)
+        assert_equal 5, idle
+        assert_equal [File.join(dir, 'm', 'a.gguf'), '/d.gguf', nil], made.first.values_at(:path, :draft, :mmproj)
+        write.({models: [{name: 'a', model: 'a.gguf', temperature: 1}]})
+        assert_raises(ArgumentError) { Citron::ServedModel.config(file) }
+        write.({models: [{name: 'a', model: 'a.gguf'}, {name: 'b', model: 'b.gguf', aliases: ['a']}]})
+        assert_match(/duplicate model names a/, assert_raises(ArgumentError) { Citron::ServedModel.config(file) }.message)
+        write.({models: []})
+        assert_raises(ArgumentError) { Citron::ServedModel.config(file) }
+      end
+    end
   end
 
   def test_rejects_bad_requests_before_streaming

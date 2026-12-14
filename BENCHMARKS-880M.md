@@ -128,3 +128,25 @@ Answers (Q0: "What is the main headline of this newspaper, and what date is prin
 - base: "MEN WALK ON MOON" … Monday, July 20 (llama.cpp gives July 20 as well; the paper says 21)
 - Swift: "MEN WALK ON MOON" … Monday, July 21, 1969
 - SC117: "MEN WALK ON MOON" … Monday, July 21
+
+## 2026-12-13 — goal 2: several models, one resident
+
+Commit `04ed08f`. Power profile: balanced. `bin/citron --listen 127.0.0.1:8090 --config examples/models.json
+--cache-ram 2048 --cache-sessions 2`, `CITRON_ANY_GPU=1 CITRON_DFLASH2_CONFIDENCE=0.25`.
+
+| Step | Time | GTT after |
+|---|---|---|
+| start (nothing loaded) | — | 0.87 GiB |
+| first request, load `qwen4` | 10.1 s (10.4, 12.4 in later runs) | 15.93 GiB |
+| swap `qwen4` → `qwen4-swift` | 17.8 s (16.1 s later) | 15.67 GiB |
+| swap `qwen4-swift` → `qwen4-sc117` (image request; encoder +0.66 s load, 1.28 s encode) | 16.7 s | 15.95 GiB |
+| swap `qwen4-sc117` → `qwen4` (by alias `qwen4-base`) | 14.8 s (10.5 s later) | 15.95 GiB |
+| idle unload after 1 minute (test config) | at 81 s idle | 0.88 GiB |
+
+Swap time is mostly reading ~13.5 GiB of weights (page cache permitting) and rebuilding the graph.
+
+Same request (step-by-step math, temperature 0, 990 tokens) in single `--model` mode and as `qwen4` in config
+mode: identical answers, 64.7 and 65.5 tok/s.
+
+DFlash2 governor per model: after `qwen4` turned drafting off (drafting 18.2 vs plain 29.1 tok/s for sampled
+prose), a swap to `qwen4-swift` and back resumed `qwen4` in plain mode without re-measuring (28.7 tok/s).
