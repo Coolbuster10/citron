@@ -200,6 +200,9 @@ module Citron
       label
     end
 
+    # Rows' RoPE positions, packed by RopePositions#rows, for graphs that take them.
+    def write_rope(arena, data); end
+
     private
 
     def record_scalar_grids(ctx)
@@ -337,6 +340,9 @@ module Citron
 
     def output_projection(x) = matrix('output', x)
 
+    # The address of each row's RoPE position and the multi-section layout (op 5's g and j).
+    def rope_operands = [@position, 0]
+
     def record(kernel, groups, *args)
       @dispatches << [kernel, groups, args + Array.new(16 - args.size, 0)]
     end
@@ -366,10 +372,11 @@ module Citron
       qg = matrix('attn_q', x)
       k = matrix('attn_k', x)
       v = matrix('attn_v', x)
+      rope_at, sections = rope_operands
       qrot, krot = [[qg, 2*dim, heads, 'q'], [k, dim, kvheads, 'k']].map do |vec, stride, n, name|
         y = alloc(dim * n)
         record(0, n, 5, vec, weight("attn_#{name}_norm.weight").first, y, stride, dim,
-               meta('rope.dimension_count'), @position, @eps, bits(meta('rope.freq_base')))
+               meta('rope.dimension_count'), rope_at, @eps, bits(meta('rope.freq_base')), sections)
         y
       end
       blocks = kvheads * dim / 32

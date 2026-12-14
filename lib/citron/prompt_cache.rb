@@ -9,7 +9,9 @@ module Citron
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
     attr_reader :cached_tokens, :device_losses, :gpu_error
 
-    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192)
+    # images: a Vision::Encoder whose rows the prompt ids may contain (negative ids).
+    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192, images: nil)
+      @images = images
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
       @session_limit, @budget = sessions, ram_mib*1024**2
@@ -72,6 +74,10 @@ module Citron
       sampling = sampling.for_generation(@vocab, ids)
       bind(sampling,ids.size-1)
       @gpu_error = nil
+      if @images
+        @target.images = @images
+        @target.rope_positions = @images.rope_positions(ids)
+      end
       boundary = ids.size - 1
       position = select_session(key,ids,boundary,reuse)
       unless position == @target.position

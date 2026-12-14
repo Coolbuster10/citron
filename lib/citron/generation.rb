@@ -1,6 +1,7 @@
 require_relative 'qwen4_prompt_graph'
 require_relative 'dflash2'
 require_relative 'prefill_pacer'
+require_relative 'rope_positions'
 
 module Citron
   module Generation
@@ -112,8 +113,10 @@ module Citron
         while (width, mode = pacer.choose(schedules, ids.size-pos-1, share))
           embedding.write_inputs(active,ids.slice(pos,width))
           positions = (pos...pos+width).to_a.pack('L<*')
+          rope = RopePositions.text.rows(pos,width)
           active[0...-1].each do |g,_,arena|
             arena[g.position*4,positions.bytesize] = positions
+            g.write_rope(arena,rope)
           end
           started = clock
           Compute.check(Compute.run_chain(chain,active.size-1,mode,true))
@@ -139,8 +142,10 @@ module Citron
           prefill_seconds = clock-prompt_start if pos == ids.size-1
           embedding.write_inputs(active,[id])
           position = [pos].pack('L<')
+          rope = RopePositions.text.rows(pos,1)
           active.each do |g,_,arena|
             arena[g.position*4,4] = position
+            g.write_rope(arena,rope)
           end
           pos += 1
           graphs.last.write_langfix_phase(active.last.last,phase,[id]) if phase && pos >= ids.size

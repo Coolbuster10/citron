@@ -79,3 +79,52 @@ the remaining ~1% is probing. Per-request spread is ±2%.
 
 Greedy path unchanged: `bin/citron-bench dflash` (summary prompt, temperature 0) output matches the
 baseline, 53.74 tok/s (baseline 54.13), 45 rounds, 4.133 tokens/round.
+
+## 2026-12-13 — goal 1: images (vision)
+
+Before: `c6cb911`. After: `7d03743`. Power profile: balanced. Projector:
+`Qwen4-GSQ/mmproj-Qwen4-35B-A3B-BF16.gguf` (ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF, 902,822,048 bytes,
+SHA-256 `93d26db1…d69a`). Encoder on the CPU (10 threads).
+
+Text-only, CLI benchmarks as in the first section (labels `rope-*`), outputs **identical** to the baseline:
+
+| Test | Before | After |
+|---|---|---|
+| ord decode | 31.16 tok/s | 32.06 tok/s |
+| dflash | 54.13 tok/s | 53.31 tok/s |
+| code decode | 30.73 tok/s | 31.01 tok/s |
+| rfc prefill, no cap | see note | 296–303 tok/s |
+
+Prefill wall time is dominated by host-side noise here: on a 10K-token RFC slice the same build measured
+276–421 tok/s across runs, while GPU time per 768-token batch stayed 1.6–1.7 s on both `c6cb911` and
+`7d03743` (A/B, alternating builds). The n-gram table is read from the ntfs-3g partition and its page cache
+state varies between runs. Compare prefill only with GPU timestamps (`CITRON_PROFILE_PROMPT=1`).
+
+Server as `llm` runs it (32K context, drafter) plus `--mmproj`, `test-1.jpeg` (640×488, a newspaper page):
+
+| | |
+|---|---|
+| image | 300 rows (20×15 grid), 20 text positions; prompt 342 tokens, same as llama.cpp |
+| encoder load / encode | 0.46 s / 1.26–1.32 s (CPU) |
+| GPU memory (GTT), 32K context | 15.95 GiB text-only, 15.95 GiB after images: **+0** |
+| server process memory (RSS) | 0.32 GiB text-only → 1.37 GiB after the first image (encoder +865 MiB) → 1.51 GiB |
+
+Agreement with llama.cpp (`~/llama.cpp/current` `cbd157412`, llama-server with the same projector, CPU
+encoder, the same rendered prompt), teacher-forced over llama.cpp's greedy answer, per position:
+
+| Prompt | Top-1 agreement | Mean total variation (llama top-10) |
+|---|---|---|
+| text-only t1 (sky) | 60/64 | 0.081 |
+| text-only t2 (newspaper description) | 61/64 | 0.088 |
+| image Q0 (headline and date), IMROPE | **62/64** | **0.042** |
+| image Q0, control: text positions | 61/64 | 0.046 |
+| image Q1 (photograph), IMROPE | **43/46** | **0.076** |
+| image Q1, control: text positions | 42/46 | 0.095 |
+
+Image prompts agree with llama.cpp as well as text prompts do. llama.cpp's own first token for Q0 depends
+on where its encoder runs ("The" 0.81 on the GPU, "Based" 0.57 on the CPU); Citron gives "Based" 0.79.
+
+Answers (Q0: "What is the main headline of this newspaper, and what date is printed on it?"):
+- base: "MEN WALK ON MOON" … Monday, July 20 (llama.cpp gives July 20 as well; the paper says 21)
+- Swift: "MEN WALK ON MOON" … Monday, July 21, 1969
+- SC117: "MEN WALK ON MOON" … Monday, July 21

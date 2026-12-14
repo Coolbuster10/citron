@@ -1,5 +1,6 @@
 require_relative 'qwen4_prompt_graph'
 require_relative 'prefill_pacer'
+require_relative 'rope_positions'
 
 module Citron
   # All widths share a single set of weights, KV caches and recurrent state.
@@ -270,10 +271,16 @@ module Citron
       @initial_history = embedding.checkpoint if track
       @position = 0
       @penalty_history = [] if sampling&.penalties?
+      @rope_positions = RopePositions.text
     end
 
     attr_reader :tokens
-    attr_writer :langfix_phase
+    attr_writer :langfix_phase, :rope_positions
+
+    # Image rows (negative ids) read their embeddings from these images.
+    def images=(images)
+      @embedding.images = images
+    end
 
     def state_bytes = @active.sum { |g,_,_| g.zero.sum { |_,words| words*4 } }
     def kv_bytes(tokens) = @active.sum { |g,_,_| g.kv_bytes(tokens) }
@@ -431,9 +438,11 @@ module Citron
       raise RangeError, 'input exceeds context' if @position+ids.size > @capacity
       @embedding.write_inputs(@active,ids)
       positions = (@position...@position+ids.size).to_a.pack('L<*')
+      rope = @rope_positions.rows(@position,ids.size)
       @active.each do |g,_,arena|
         next if !head && g==@active.last.first
         arena[g.position*4,positions.bytesize] = positions
+        g.write_rope(arena,rope)
       end
       if @penalty_history
         if head
@@ -441,7 +450,8 @@ module Citron
           history = graph.write_penalty_history(arena,@penalty_history,ids)
           @penalty_history = history unless @pending
         else
-          @penalty_history = (@penalty_history + ids.last(Sampling::HISTORY)).last(Sampling::HISTORY)
+          # Image rows (negative ids) are not tokens to penalize.
+          @penalty_history = (@penalty_history + ids.last(Sampling::HISTORY).reject(&:negative?)).last(Sampling::HISTORY)
         end
       end
       if head && @langfix_phase

@@ -18,7 +18,7 @@ void pool_index_key() {
         float v=0.25*(readf(p.b+i)+readf(p.b+128+i)+readf(p.b+256+i)+readf(p.a+i));
         pooled_dims[i]=v; ss+=v*v;
     }
-    write_pool(ss,pos,p.c,p.e,p.f,p.g,p.h);
+    write_pool(ss,pos,p.c,p.e,p.f,p.g,p.h,p.j==0u ? 0u : p.j+3u,p.k);
 }
 
 #ifdef PROMPT
@@ -38,7 +38,7 @@ void pool_index_key_rows() {
         float v=0.25*(readf(p.m+i)+readf(p.m+128+i)+readf(p.m+256+i)+readf(p.a+i));
         pooled_dims[i]=v; ss+=v*v;
     }
-    write_pool(ss,pos,p.c,p.e,p.f,p.g,p.h);
+    write_pool(ss,pos,p.c,p.e,p.f,p.g,p.h,p.j==0u ? 0u : p.j+3u,p.k);
 }
 #endif
 

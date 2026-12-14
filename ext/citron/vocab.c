@@ -24,6 +24,12 @@ static const struct llama_vocab *vocabulary(VALUE value) {
     return llama_model_get_vocab(model);
 }
 
+const struct llama_model *citron_vocab_model(VALUE value) {
+    struct llama_model *model = *handle(value);
+    if (!model) rb_raise(rb_eIOError, "vocabulary is closed");
+    return model;
+}
+
 static VALUE vocab_open(VALUE self, VALUE path) {
     struct llama_model_params params = llama_model_default_params();
     params.vocab_only = true;

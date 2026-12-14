@@ -64,6 +64,10 @@ parser = OptionParser.new do |opts|
     raise OptionParser::InvalidArgument, 'cache-ram must be nonnegative' if v.negative?
     server_options[:cache_ram] = v
   end
+  opts.on('--mmproj FILE', 'Qwen 4 vision projector GGUF: accept images (loaded on the first image)') do |file|
+    raise OptionParser::InvalidArgument, "#{file} is not a file" unless File.file?(file)
+    server_options[:mmproj] = file
+  end
 
   opts.separator ''
   opts.separator 'Stdin generation options'

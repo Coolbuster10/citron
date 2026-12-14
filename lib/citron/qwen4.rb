@@ -85,6 +85,10 @@ module Citron
     end
 
     # Each verifier row sees the committed prefix and its own speculative inputs.
+    def write_rope(arena, data)
+      arena[@rope_input*4,data.bytesize] = data if @rope_input
+    end
+
     def write_penalty_history(arena, history, ids)
       rows = ids.map do |id|
         history = (history + [id]).last(Sampling::HISTORY)
@@ -159,14 +163,23 @@ module Citron
     def meta(key) = @model.metadata.fetch("qwen4exp.#{key}")
     def streams = meta('hyper_connection.count')
     def input_width = @emb * streams
+    # Six words per row: the row's (t, h, w) and its pooled index key's (t, h, w).
+    def rope_operands
+      @rope_input ||= alloc(6)
+      sections = @model.metadata.fetch('qwen4exp.rope.dimension_sections', [0,0,0,0])
+      [@rope_input, sections[1] | sections[2] << 8]
+    end
+
     def extra_inputs
       inputs = @ple_input ? [[@ple_input,@emb]] : []
+      inputs << [@rope_input,6] if @rope_input
       inputs << [@penalty_input,Sampling::HISTORY] if @penalty_input
       inputs << [@reasoning_input,1] if @reasoning_input
       inputs
     end
     def relocate_extra_inputs(resolve)
       @ple_input = resolve.call(@ple_input) if @ple_input
+      @rope_input = resolve.call(@rope_input) if @rope_input
       @penalty_input = resolve.call(@penalty_input) if @penalty_input
       @reasoning_input = resolve.call(@reasoning_input) if @reasoning_input
     end
@@ -230,8 +243,8 @@ module Citron
     QWEN4_FIELDS = {
       8=>[1,2,3], 21=>[1,3], 22=>[1,2,3], 23=>[1,2,3,4], 24=>[1,2,3],
       25=>[2,3], 26=>[1,2,3,4,7], 27=>[1,2,3,4], 28=>[1,2,3,6],
-      29=>[1,4], 30=>[1,3,4], 31=>[1,2,3,4], 32=>[1,2], 33=>[1,2,3,7], 34=>[1,7,8], 36=>[1,2], 41=>[1,3], 42=>[1,2],
-      43=>[1,3,4], 44=>[1,3,4], 45=>[1,4,13]
+      29=>[1,4,10], 30=>[1,3,4], 31=>[1,2,3,4], 32=>[1,2], 33=>[1,2,3,7], 34=>[1,7,8], 36=>[1,2], 41=>[1,3], 42=>[1,2],
+      43=>[1,3,4], 44=>[1,3,4], 45=>[1,4,10,13]
     }.freeze
     def token_fields(op) = QWEN4_FIELDS.fetch(op) { super }
     def serial_op?(op) = op == 28 || op == 29 || op == 34 || super
@@ -345,7 +358,7 @@ module Citron
         return
       end
       if kernel.zero? && args.first == 29 && args[13].zero? && first.zero? && count >= 32 && count % 4 == 0
-        params = args[1,8]+[count]
+        params = args[1,8]+[count,args[10],args[11]]
         @prompt_dispatches << [prompt_kernel('qwen4_pool_prompt'),params.pack('L*').ljust(64,"\0"),count/4,1]
         return
       end
@@ -740,13 +753,14 @@ module Citron
       q = matrix('indexer.q_proj', x)
       k = matrix('indexer.k_proj', x)
       query = alloc(width*heads)
+      rope_at, sections = rope_operands
       record(0, heads, 5, q, weight('indexer.q_norm.weight').first, query, width, width,
-             meta('rope.dimension_count'), @position, @eps, bits(meta('rope.freq_base')))
+             meta('rope.dimension_count'), rope_at, @eps, bits(meta('rope.freq_base')), sections)
       pooled = reserve(blocks*width/2)
       @kv_layout << [pooled,width/2,pool]
       ring = state(pool*width)
       record(0, 1, 29, k, ring, pooled, @position, weight('indexer.k_norm.weight').first,
-             @eps, meta('rope.dimension_count'), bits(meta('rope.freq_base')))
+             @eps, meta('rope.dimension_count'), bits(meta('rope.freq_base')), 0, rope_at, sections)
       key_op = @dispatches.last
       # Verification rows build their rings in parallel (op 45).
       row_unit(key_op, key_op) do |stride, rows|
@@ -1106,12 +1120,17 @@ module Citron
       @heads = @sizes.size
       @multipliers,@offsets,@sizes = @multipliers.pack('Q*'),@offsets.pack('L*'),@sizes.pack('L*')
       @history = Array.new(depth, @eos)
+      # Image rows (negative ids) gather this token for the n-gram table, as in llama.cpp.
+      @image_pad = model.metadata['qwen4exp.ple.image_token_id'] || @eos
       @main = Weights::MappedRows.new(model.path,@embedding)
       @shard = Weights::MappedRows.new(shard_path,@table)
     rescue StandardError
       @main&.close
       raise
     end
+
+    # Embedding rows of image rows, by id: an object answering row(id).
+    attr_writer :images
 
     def checkpoint = @history.dup
     def restore(history) = @history.replace(history)
@@ -1129,12 +1148,20 @@ module Citron
       # A decode window can touch sixteen unrelated PLE rows per token.
       prefetch = ids.size <= 8
       @main.gather_packed(packed,@copies,prefetch:prefetch) { |bytes| arena.pointer(graph.input*4,bytes) }
+      # Every stream of an image row starts as the image embedding.
+      width = @embedding.dims.first
+      ids.each_with_index do |id,k|
+        next unless id.negative?
+        data = @images.row(id)*@copies
+        arena[(graph.input+k*width*@copies)*4,data.bytesize] = data
+      end
       active.each do |g,_,dst|
         @shard.gather_packed(rows,prefetch:prefetch) { |bytes| dst.pointer(g.ple_input*4,bytes) } if g.ple_input
       end
     end
 
     def ple_rows(ids)
+      ids = ids.map { |id| id.negative? ? @image_pad : id }
       raise RangeError, 'invalid token ID' unless ids.all? { |id| id.between?(0,@embedding.dims.last-1) }
       packed = ids.pack('L*')
       history = @history.pack('L*')
@@ -1146,6 +1173,7 @@ module Citron
     private :ple_rows
 
     def advance_history(id)
+      id = @image_pad if id.negative?
       @history.unshift(id).pop
       @history.fill(@eos) if id == @eos
     end

@@ -4,6 +4,7 @@ require 'webrick'
 require_relative '../citron'
 require_relative 'chat'
 require_relative 'prompt_cache'
+require_relative 'vision'
 
 module Citron
   class Server
@@ -85,7 +86,7 @@ module Citron
       app&.close
     end
 
-    def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
+    def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192, mmproj: nil,
                    reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
@@ -98,13 +99,15 @@ module Citron
       @vocab = Vocab.open(path)
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
-      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram)
+      @vision = Vision::Encoder.new(mmproj,@vocab,@model.metadata.fetch('qwen4exp.embedding_length')) if mmproj
+      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,images:@vision)
       @slot = Mutex.new
       @created = Time.now.to_i
     end
 
     def close
       @cache.close
+      @vision&.close
       Vocab.close(@vocab)
     end
 
@@ -122,7 +125,8 @@ module Citron
       res['Content-Type'] = 'application/json'
       route = req.path
       method = req.request_method
-      model = {id: @name, object: 'model', created: @created, owned_by: 'citron'}
+      model = {id: @name, object: 'model', created: @created, owned_by: 'citron',
+               capabilities: @vision ? %w[completion multimodal] : %w[completion]}
       result = case route
                when '/health' then return health(res)
                when '/props' then properties
@@ -155,7 +159,7 @@ module Citron
 
     def properties
       {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
-       modalities: {vision: false, audio: false, video: false},
+       modalities: {vision: !@vision.nil?, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
        chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
        default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed,
@@ -204,10 +208,10 @@ module Citron
         effort = data['reasoning_effort'] if data['reasoning_effort']
       end
       sampling = Sampling.new(reasoning: effort, draft: @draft, **@sampling_options.merge(options))
-      conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto')) if chat
+      conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), vision: !@vision.nil?) if chat
       text = chat ? conversation.prompt(sampling) : data['prompt']
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
-      ids = Vocab.tokens(@vocab, text)
+      ids = conversation && !conversation.images.empty? ? @vision.tokens(text, conversation.images) : Vocab.tokens(@vocab, text)
       room = @capacity - ids.length
       raise ArgumentError, "prompt has #{ids.length} tokens with a context size of #{@capacity}" unless room.positive?
       pre_encode = data['n_predict'] == 0 && !data.key?('max_tokens') && !data.key?('max_completion_tokens')

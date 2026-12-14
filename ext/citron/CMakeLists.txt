@@ -10,16 +10,19 @@ set(llama_src "${root}/deps/llama.cpp")
 set(BUILD_SHARED_LIBS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(GGML_BACKEND_DL OFF)
+# The vision encoder: llama.cpp's mtmd library alone, without video (ffmpeg).
+set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
+set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
 add_subdirectory("${llama_src}" llama EXCLUDE_FROM_ALL)
 find_package(Vulkan REQUIRED)
 find_package(OpenMP REQUIRED COMPONENTS C)
 
-add_library(citron_native MODULE bindings.c compute.c weights.c vocab.c
+add_library(citron_native MODULE bindings.c compute.c weights.c vocab.c vision.c
     "${root}/src/compute.c" "${root}/src/compact.c" "${root}/src/weights.c")
 set_target_properties(citron_native PROPERTIES LINKER_LANGUAGE CXX)
 target_include_directories(citron_native PRIVATE "${root}/src" "${llama_src}/ggml/src"
     "${RUBY_HEADER_DIR}" "${RUBY_ARCH_HEADER_DIR}")
-target_link_libraries(citron_native PRIVATE llama ggml Vulkan::Vulkan OpenMP::OpenMP_C)
+target_link_libraries(citron_native PRIVATE mtmd llama ggml Vulkan::Vulkan OpenMP::OpenMP_C)
 set_target_properties(citron_native PROPERTIES PREFIX "" SUFFIX ".${RUBY_DLEXT}"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

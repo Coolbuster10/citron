@@ -1,13 +1,17 @@
 require 'json'
 require 'securerandom'
 require_relative 'sampling'
+require_relative 'vision'
 
 module Citron
   # Text turns and function calls in the Qwen4 GGUF chat template.
   class Chat
-    attr_reader :tools
+    attr_reader :tools, :images
 
-    def initialize(messages, tools, choice)
+    # vision: render image_url parts as Vision::MARKER and collect their URLs in images.
+    def initialize(messages, tools, choice, vision: false)
+      @vision = vision
+      @images = []
       raise ArgumentError, 'messages must be a nonempty array' unless messages.is_a?(Array) && !messages.empty?
       raise ArgumentError, 'tool_choice must be auto or none' unless %w[auto none].include?(choice)
       raise ArgumentError, 'tools must be an array' unless tools.is_a?(Array)
@@ -23,6 +27,7 @@ module Citron
     end
 
     def prompt(sampling)
+      @images = []
       header = "<|im_start|>system\nReasoning effort is set to #{Sampling::DEFAULT_EFFORT}."
       unless @tools.empty?
         header << "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
@@ -35,16 +40,23 @@ module Citron
         raise ArgumentError, 'invalid chat message' unless msg.is_a?(Hash) && %w[system developer user assistant tool].include?(msg['role'])
         role = msg['role'] == 'developer' ? 'system' : msg['role']
         content = msg['content']
-        if content.is_a?(Array)
+        parts = content.is_a?(Array)
+        if parts
           content = content.map do |part|
             raise ArgumentError, 'expected a text content part' unless part.is_a?(Hash)
-            # APU port: this engine has no vision; keep the conversation going instead of failing on images/files
+            if part['type'] == 'image_url' && @vision
+              url = part['image_url'].is_a?(Hash) ? part['image_url']['url'] : part['image_url']
+              raise ArgumentError, 'expected an image_url with a url' unless url.is_a?(String)
+              @images << url
+              next Vision::MARKER
+            end
+            # APU port: keep the conversation going instead of failing on parts this server can't read
             next "[#{part['type'] || 'attachment'} omitted: this model can't see images or files]" unless part['type'] == 'text'
             checked(part['text'])
           end.join
         end
         content = '' if content.nil? && role == 'assistant' && msg['tool_calls'].is_a?(Array)
-        content = checked(content)
+        content = checked(content, markers: parts)
         if role == 'assistant'
           content = "<think>#{checked(msg.fetch('reasoning_content','')).strip}</think>#{content.strip}"
           calls = msg.fetch('tool_calls', [])
@@ -85,9 +97,11 @@ module Citron
 
     def identifier?(s) = s.is_a?(String) && !s.empty? && !s.match?(/[<>\r\n]/)
 
-    def checked(text)
+    # markers: the text was joined from content parts, so image markers are ours.
+    def checked(text, markers: false)
       raise ArgumentError, 'expected text message content' unless text.is_a?(String)
       raise ArgumentError, 'message contains a reserved turn delimiter' if text.match?(/<\|(?:im_start|im_end|endoftext)\|>/)
+      raise ArgumentError, 'message contains a reserved character' if !markers && text.include?(Vision::MARKER)
       text
     end
 

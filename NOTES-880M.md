@@ -58,6 +58,37 @@
   later: the target's feature tap holds only the last forward's rows.
 - Dead end: probing every 12 segments cost ~5% (each 64-token probe at 20 instead of 30 tok/s is ~1 s).
 
+## Images (goal 1)
+
+- Projector `qwen3vl_merger`, 27 ViT layers, 2×2 merge, output 2048 wide = the text embedding; no deepstack
+  (all `is_deepstack_layers` are 0). llama.cpp's `mtmd` (static, `LLAMA_BUILD_MTMD`, video off) encodes on
+  the CPU: 1.3 s for a 640×488 image, +865 MiB RSS, no GPU memory. Loaded on the first image.
+- What llama.cpp does, and Citron now copies:
+  - chunks: text `<|vision_start|>` (248053), the image rows, text `<|vision_end|>` (248054);
+  - each image row's four hyper-connection streams start as its embedding;
+  - n-gram (PLE) table input at image rows: `qwen4exp.ple.image_token_id` (248056);
+  - RoPE: `IMROPE`, sections [11,11,10]: pair i takes h if i%3==1 && i<33, w if i%3==2 && i<30, else t.
+    Image rows (p, p+row, p+col); text after the image continues at p+max(rows, cols);
+  - pooled index keys rotate to their first member's (t, h, w);
+  - causal mask inside an image is raster order (`is_2d_gt`), i.e. Citron's sequential order.
+- Citron: row position (KV row, causal bound, sparse selection) unchanged; a six-word per-row input
+  holds the row's (t, h, w) and its pool's, read by op 5 (`p.g`), ops 29/45 (`p.j`) and the batched pool
+  kernel. Sections word 0 = one position, so the generic graph and text are bit-identical.
+- Image rows are negative ids: -((sha256[0,48 bits] << 12) | row) - 1. The prompt cache compares them like
+  tokens. Mapped to 248056 for the embedding gather and n-gram table; never put in the penalty history.
+- Encoded images are cached (512 MiB) for later turns; a request's own images are never evicted.
+- http(s) image URLs: like llama-server without `--media-allow-private-urls`: loopback, RFC 1918,
+  link-local, 100.64/10 (Tailscale), ULA refused; the checked address is the one connected to.
+- Verification: llama.cpp's own top-1 for a borderline first token flips with its encoder device, so
+  first-token comparisons are not decisive. Teacher forcing llama.cpp's answer through Citron
+  (`audit_logits` per step) is; see BENCHMARKS-880M.md.
+
+## Prefill timing noise
+
+- Wall-clock prefill varies ±25% between identical runs; GPU time per batch varies ±5%. The difference is
+  host-side (n-gram rows read from ntfs-3g, page cache). Goal 3: look at overlapping or prefetching the
+  n-gram rows of batch k+1 while batch k runs, and at keeping the table on a faster filesystem.
+
 ## Tooling
 
 - `rake test` needs minitest 5 (minitest 6 removed `stub`); it is not installed system-wide here.
