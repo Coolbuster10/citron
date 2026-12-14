@@ -104,6 +104,38 @@
   host-side (n-gram rows read from ntfs-3g, page cache). Goal 3: look at overlapping or prefetching the
   n-gram rows of batch k+1 while batch k runs, and at keeping the table on a faster filesystem.
 
+## Speed (goal 3)
+
+- Decode is near the memory ceiling: dense weights 1825 MiB per token in ~24.3 ms (~79 GB/s of ~90
+  measured), routed experts 361 MiB in 6.4 ms. Verification (8 rows) runs its dense part at ~61 GB/s.
+- `lib/citron/tuning.rb`: GPU-specific shapes (DEFAULTS = what the kernels were written for; per-device
+  entries; `CITRON_TUNE=key=value,...` overrides). `diagnostics/sweep-tuning` measures them:
+  - decode: `--model M --expect build/iterate/base-ord.txt` (matvec_wave, matvec_lanes);
+  - verification: add `--draft D --limit 512 --expect build/iterate/base-dflash.txt` (verify_lanes);
+  - prefill: `--prefill rfc.prompt` (delta_tokens; wall time, alternate runs).
+  Re-run all three after the ntfs3 switch and on Linux 7.4 (AMD PerfOpt).
+- Kept: `delta_tokens: 256` for the 880M. A DeltaNet prefill scan longer than ~1024 tokens stops fitting
+  the caches (2048 tokens: 2.2x the per-token cost of 1024); split scans are bit-identical.
+- 880M default since 2026-12-14 (user's decision): 64 lanes per row for decode and verification, wave64
+  (+2.3% decode, +3.6% DFlash2). The reduction order changes, so temperature-0 output differs from
+  upstream wherever two tokens are nearly tied. First differing output token (re-tokenized outputs):
+  summary prompt token 19 (upstream " on", 880M " (~"); DFlash2 summary token 2 ("Summary" vs "One");
+  code prompt token 28 ("require" vs "class"); RFC 32-token answer identical.
+  - References: `test/reference-880m/*.txt` (880M default) and `test/reference-880m/exact/*.txt`
+    (upstream-identical). `diagnostics/check-880m --models-dir DIR --rfc rfc9113.txt [--exact]` runs the
+    four checks; `--save` replaces the references after an intended change.
+  - Opt out: `CITRON_TUNE=exact` (no device entry: upstream shapes and output; more keys may follow,
+    e.g. `exact,delta_tokens=256`, which stays bit-identical).
+- Dead ends: a specialization-constant workgroup size (`local_size_x_id`) gave wrong output on RADV
+  (every row reduction broke); a `row >= p.rows` bound in tile_matvec broke the drafter and prefill (callers
+  use that operand differently); wave64 alone, and 8/16 lanes per row, gained nothing.
+- Prefill GPU profile, last 2048-token batch at ~47K tokens (`CITRON_PROFILE_PROMPT_MODE=28`): after the
+  split, backbone_wmma 784 ms, routed_wmma 631, cutoff_prompt 406, sparse_gated 377, delta_wave 251; the
+  dense WMMA reaches ~10 TFLOPS. IQ-format experts use matrix cores only in graphs of batch >= 4096.
+- DFlash2 round: ~65 ms GPU (draft ~9 ms: vocabulary projection 4.4 ms at the ceiling), ~12 ms host, of
+  which ~11 ms reading 128 n-gram rows through ntfs-3g (~1% Ruby). Re-measure on ntfs3.
+- ntfs-3g drops a file's page cache whenever a process opens it: every run reads the n-gram table cold.
+
 ## Tooling
 
 - `rake test` needs minitest 5 (minitest 6 removed `stub`); it is not installed system-wide here.

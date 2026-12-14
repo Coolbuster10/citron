@@ -138,6 +138,12 @@ module Citron
       end
     end
 
+    # GPU times of the last run of one recorded prompt schedule (1, or a tail mode).
+    public def schedule_times(ctx, mode)
+      width, base, params, dispatches = mode == 1 ? [@batch, @prompt_base, @prompt_params, @prompt_dispatches] : @tails.fetch(mode)
+      prompt_times(ctx, base, params, @split_dispatches&.[](width) || dispatches)
+    end
+
     def build_tail_schedules
       full = [@batch,@prompt_base,@prompt_params,@prompt_dispatches]
       @tails = {}

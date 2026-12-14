@@ -1,0 +1,61 @@
+#!/usr/bin/env ruby
+# Re-measure the GPU-specific kernel shapes in lib/citron/tuning.rb.
+#
+#   diagnostics/sweep-tuning --model FIRST-SHARD.gguf [--draft DRAFTER.gguf] [--prompt FILE] [--limit N]
+#                            [--expect FILE] [--prefill PROMPT] [SETTING ...]
+#
+# Each SETTING is a CITRON_TUNE value (e.g. matvec_wave=64,matvec_lanes=64); "default"
+# runs the table's current choice. Without settings, a standard grid is swept. Every
+# run is a temperature-0 ordinary decode with --profile decode; the report shows decode
+# speed, the per-token time of the projection stage, and whether the output matches
+# --expect (a known-good output of the same command), else the first setting's.
+# With --draft, each run is a DFlash2 decode instead and the report shows its
+# verification time per round (verify_lanes). With --prefill PROMPT (a long prompt,
+# e.g. examples/rfc-summary-prompt output), each run prefills it at 64K context and
+# reports prefill speed (delta_tokens); compare wall times only across alternating runs.
+# Stop the server first: only one model fits.
+require 'optparse'
+require 'open3'
+
+root = File.expand_path('..', __dir__)
+options = {prompt: File.join(root, 'examples/summary-prompt.txt'), limit: 256}
+OptionParser.new do |o|
+  o.on('--model PATH') { |v| options[:model] = v }
+  o.on('--prompt FILE') { |v| options[:prompt] = v }
+  o.on('--limit N', Integer) { |v| options[:limit] = v }
+  o.on('--expect FILE') { |v| options[:expect] = v }
+  o.on('--draft PATH') { |v| options[:draft] = v }
+  o.on('--prefill PROMPT') { |v| options[:prefill] = v }
+end.parse!
+abort 'missing --model' unless options[:model]
+
+grid = if !ARGV.empty? then ARGV
+       elsif options[:prefill] then [0, 1024, 512, 256, 128].map { |n| "delta_tokens=#{n}" }
+       elsif options[:draft] then ['default'] + [16, 64].map { |lanes| "verify_lanes=#{lanes}" }
+       else ['default'] + [64, 32].product([8, 16, 32, 64]).filter_map { |wave, lanes| "matvec_wave=#{wave},matvec_lanes=#{lanes}" unless lanes > wave }
+       end
+
+reference = options[:expect] && File.binread(options[:expect])
+puts format('%-52s %9s %12s  %s', 'setting', 'tok/s', options[:prefill] ? 'prefill' : options[:draft] ? 'verify' : 'projection', 'output')
+grid.uniq.each do |setting|
+  env = {'CITRON_ANY_GPU' => '1', 'CITRON_TUNE' => setting == 'default' ? '' : setting}
+  env['CITRON_PROFILE'] = 'decode' unless options[:draft] || options[:prefill]
+  cmd = [File.join(root, 'bin/citron'), '--raw-prompt', '--model', options[:model],
+         '--context-size', options[:prefill] ? '65536' : '32768', '--temperature', '0',
+         '--max-output-tokens', options[:prefill] ? '32' : options[:limit].to_s]
+  cmd += ['--draft', options[:draft]] if options[:draft]
+  out, err, status = Open3.capture3(env, *cmd, stdin_data: File.binread(options[:prefill] || options[:prompt]), chdir: root, binmode: true)
+  unless status.success?
+    puts format('%-52s failed: %s', setting, err.lines.grep(/Error|rror:/).first&.strip)
+    next
+  end
+  rate = (err[/decode ([0-9.]+) emitted tokens\/s/, 1] || err[/emitted, ([0-9.]+) emitted tokens\/s/, 1]).to_f
+  projection = (options[:draft] ? err[/([0-9.]+) ms\/round verify/, 1] : err[/mean of \d+ decode steps projection\s+([0-9.]+) ms/, 1]).to_f
+  if options[:prefill]
+    rate = err[/^prefill \d+ tokens .*\(([0-9.]+) tokens\/s\)/, 1].to_f
+    projection = rate
+  end
+  reference ||= out
+  detail = options[:prefill] ? format('%9.1f t/s', projection) : format('%9.3f ms', projection)
+  puts format('%-52s %9.2f %s  %s', setting, rate, detail, out == reference ? 'same' : 'DIFFERENT')
+end

@@ -283,6 +283,29 @@ module Citron
 
     # Hard expert routing amplifies small recurrent errors. Keep the scalar
     # multiplication and summation order while reusing state across the batch.
+    # A long DeltaNet scan streams every token's keys and queries through each
+    # workgroup; past a GPU-specific length that stops fitting the caches (on the
+    # 880M 2048 tokens cost 2.2x per token of 1024). Split it into consecutive
+    # dispatches of at most delta_tokens: the state carries over through memory,
+    # so the results are unchanged.
+    def record_prompt_rows(ctx, previous, width, dispatches)
+      limit = @tuning[:delta_tokens]
+      kernel = @prompt_kernels[['qwen4_delta_wave', nil, nil]]
+      if limit.positive? && kernel && width > limit
+        dispatches = dispatches.flat_map do |op|
+          next [op] unless op[0] == kernel
+          x, coefficients, state, result, kh, vh, batch, position = op[1].unpack('L8')
+          (0...batch).step(limit).map do |first|
+            params = [x+first*128*(2*kh+vh), coefficients+first*4*vh, state, result+first*128*vh,
+                      kh, vh, [limit, batch-first].min, position+first]
+            [kernel, params.pack('L*').ljust(64,"\0"), *op[2..]]
+          end
+        end
+        (@split_dispatches ||= {})[width] = dispatches   # for profiling labels
+      end
+      super
+    end
+
     def schedule_delta(args, groups)
       vh = groups / 128
       coefficients = @delta_coefficients
@@ -1162,6 +1185,16 @@ module Citron
       active.each do |g,_,dst|
         @shard.gather_packed(rows,prefetch:prefetch) { |bytes| dst.pointer(g.ple_input*4,bytes) } if g.ple_input
       end
+    end
+
+    # Start reading the n-gram rows of the tokens after the ones written next, so
+    # the reads overlap the GPU work in between. The history is left unchanged.
+    def prefetch(ids)
+      saved = @history.dup
+      _,rows = ple_rows(ids)
+      @shard.prefetch_packed(rows)
+    ensure
+      @history.replace(saved)
     end
 
     def ple_rows(ids)

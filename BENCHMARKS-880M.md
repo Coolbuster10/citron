@@ -150,3 +150,88 @@ mode: identical answers, 64.7 and 65.5 tok/s.
 
 DFlash2 governor per model: after `qwen4` turned drafting off (drafting 18.2 vs plain 29.1 tok/s for sampled
 prose), a swap to `qwen4-swift` and back resumed `qwen4` in plain mode without re-measuring (28.7 tok/s).
+
+## 2026-12-13 — goal 3, steps 0–1: n-gram reads and prefetch
+
+Power profile: balanced. Prompt: `ruby examples/rfc-summary-prompt` on the first 190,000 bytes of RFC 9110
+(45,117 tokens), `bin/citron --raw-prompt --context-size 65536 --temperature 0`, no prefill cap. Host time
+measured with a probe around `Qwen4Embedding#write_inputs` and its row gathers.
+
+Drive cost: on ntfs-3g every run reads the n-gram rows cold (FUSE drops a file's page cache when a process
+opens it, so a second run is no faster; `posix_fadvise(DONTNEED)` changes nothing). Before prefetch, prefill
+spent 42–65 s of 155–167 s waiting for n-gram rows (~30 µs per row, ~720K rows); the GPU's own time was
+102–105 s (≈ 430–440 tok/s if inputs were free). Hashing and the token-embedding gather cost <1 s.
+
+Prefetch (`ba31747`), alternating runs, identical output:
+
+| Run | Prefill | Waiting for n-gram rows |
+|---|---|---|
+| off | 280.7 tok/s | 57.2 s |
+| on | 366.4 tok/s | 0.1 s |
+| off | 307.7 tok/s | 42.4 s |
+| on | 378.7 tok/s | 15.1 s |
+
+Drafter per round (summary prompt, temperature 0, one profiled round, `--profile draft`): layers 0–2 0.85 ms each
+(~61 GB/s), layers 3–4 1.51 and 1.74 ms, vocabulary projection 4.44 ms (398 MiB shared head, ~94 GB/s: at the
+ceiling), candidate selection 0.16 ms; 10.4 ms in all. Verification is 67 ms per round.
+
+Decode per token (`--profile decode`, summary prompt): dense weights 1825 MiB in 25.9 ms (~74 GB/s), routed
+experts 361 MiB in 6.4 ms (~59 GB/s); 30.9 tok/s.
+
+## 2026-12-13 — goal 3, step 2: decode and verification kernels
+
+Power profile: balanced. `diagnostics/sweep-tuning` (commits `e89e71a`, and the verify_lanes commit), summary
+prompt, temperature 0, compared with the baseline outputs (`build/iterate/base-ord.txt`, `base-dflash.txt`).
+
+Decode (`--profile decode`, projection = dense weights, 1825 MiB per token):
+
+| CITRON_TUNE | projection per token | output |
+|---|---|---|
+| default (wave32, 32 lanes per row) | 24.3–24.6 ms (~79 GB/s) | same |
+| matvec_wave=64,matvec_lanes=32 | 24.3 ms | same |
+| matvec_wave=64,matvec_lanes=64 | 23.4 ms (−4%) | different |
+| 8 or 16 lanes | refused (rows not divisible) | — |
+
+Without profiling, alternating: default 29.9 / 30.8 tok/s, wave64 + 64 lanes 31.0 / 31.2 tok/s (+2.3%).
+An earlier sweep that also varied the workgroup size (spec-constant `local_size_x_id`) produced wrong
+output on RADV for every setting and is void; the workgroup size stays 128.
+
+DFlash2 verification (8 rows: `tile_prompt` 31.5 ms of 59.5 ms, ~61 GB/s; routed experts 22 ms; mixing 7.3 ms):
+
+| CITRON_TUNE | DFlash2 | verify per round | output |
+|---|---|---|---|
+| default | 54.1 / 55.2 tok/s | 65.9 / 64.4 ms | same |
+| verify_lanes=64 | 55.3 tok/s | 61.4 ms | different |
+| matvec_wave=64,matvec_lanes=64,verify_lanes=64 | 57.2 tok/s (+3.6%) | — (different text) | different from token 2 |
+
+DFlash2 round, host side (probe around the native GPU calls, summary prompt, 44 rounds, temperature 0): 77.6 ms
+per round, 65.2 ms in GPU calls, 12.4 ms outside: n-gram rows for the verified tokens 11.25 ms (128 rows through
+ntfs-3g), token embeddings 0.47 ms, sampling 0.28 ms, other Ruby ~0.4 ms (~1%, so nothing moved to C).
+
+## 2026-12-13 — goal 3, steps 3–4: prefill and drafter; final check
+
+Power profile: balanced. Prefill GPU time per op, last 2048-token batch of the 49K RFC 9113 prompt (pacer rung of
+the 4096 graph, `CITRON_PROFILE_PROMPT_MODE=28`, commit `e4aafb6`):
+
+| delta_tokens | delta_wave | whole batch | GPU-bound |
+|---|---|---|---|
+| 0 (one scan) | 1037 ms | 5015 ms | 408 tok/s |
+| 1024 | 512 ms | 4580 ms | 447 tok/s |
+| 512 | 264 ms | 4422 ms | 463 tok/s |
+| **256 (880M default)** | **251 ms** | **4242 ms** | **483 tok/s** |
+
+Same-session wall clock, 49K RFC prompt, 32 output tokens, outputs identical to `base-rfc`: delta_tokens 0
+340.4, 1024 384.8, 512 343.3, 256 381.9 tok/s; final run 339.7 tok/s. Wall time still varies ±10–15% between
+runs here (n-gram reads through ntfs-3g); compare GPU times.
+
+Drafter, `CITRON_PROFILE_DRAFT=1`: round 1 layers 0.83–0.85 ms each, round 20 0.86–1.19 ms; vocabulary projection
+4.4 ms; 8.8–9.3 ms per round. The earlier 1.5–1.7 ms for layers 3–4 did not reproduce.
+
+Final check (labels `goal3-*`, commit `37cda74`), outputs identical to the baselines:
+
+| Test | Baseline | Goal 3 |
+|---|---|---|
+| ord decode | 31.16 tok/s | 31.01 tok/s |
+| dflash | 54.13 tok/s | 53.01 tok/s |
+| code decode | 30.73 tok/s | 30.56 tok/s |
+| rfc prefill, no cap | 257.0 tok/s (cap 256) | 339.7 tok/s (GPU-bound 483) |

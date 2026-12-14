@@ -112,6 +112,8 @@ module Citron
         share = PrefillPacer.share(graphs[0...-1])
         while (width, mode = pacer.choose(schedules, ids.size-pos-1, share))
           embedding.write_inputs(active,ids.slice(pos,width))
+          upcoming = ids.slice(pos+width,width)
+          embedding.prefetch(upcoming) if upcoming && upcoming.size > 1
           positions = (pos...pos+width).to_a.pack('L<*')
           rope = RopePositions.text.rows(pos,width)
           active[0...-1].each do |g,_,arena|
@@ -125,6 +127,10 @@ module Citron
           if mode == 1 && ENV['CITRON_PROFILE_PROMPT']
             collect_gpu_times(active[0...-1], :prompt_times, full_times) if full_times
             last_batch = collect_gpu_times(active[0...-1], :prompt_times)
+          elsif mode.to_s == ENV['CITRON_PROFILE_PROMPT_MODE']
+            last_batch = active[0...-1].each_with_object(Hash.new(0.0)) do |(g,ctx,_),sums|
+              g.schedule_times(ctx, mode).each { |name,ms| sums[name] += ms }
+            end
           end
           pos += width
         end

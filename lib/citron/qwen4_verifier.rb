@@ -326,7 +326,7 @@ module Citron
       while offset < ids.size
         width, mode = pacer.choose(schedules,ids.size-offset,@share)
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        forward(ids.slice(offset,width),mode,false)
+        forward(ids.slice(offset,width),mode,false,upcoming:ids.slice(offset+width,width))
         pacer.record(width,Process.clock_gettime(Process::CLOCK_MONOTONIC)-started)
         yield(@position-width,width) if block_given?
         offset += width
@@ -434,9 +434,11 @@ module Citron
       @deferred_restore = nil
     end
 
-    def forward(ids,mode,head,checkpoint:false)
+    # upcoming: the next prompt tokens, whose n-gram rows are read during this batch.
+    def forward(ids,mode,head,checkpoint:false,upcoming:nil)
       raise RangeError, 'input exceeds context' if @position+ids.size > @capacity
       @embedding.write_inputs(@active,ids)
+      @embedding.prefetch(upcoming) if upcoming && upcoming.size > 1
       positions = (@position...@position+ids.size).to_a.pack('L<*')
       rope = @rope_positions.rows(@position,ids.size)
       @active.each do |g,_,arena|

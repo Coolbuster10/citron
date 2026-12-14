@@ -1,0 +1,7 @@
+<|im_start|>user
+Write a Ruby method that parses an HTTP/1.1 request line and headers from a String, returning a Hash. Handle folded headers and invalid input with clear exceptions. Include short tests using minitest.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

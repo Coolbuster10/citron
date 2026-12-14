@@ -1,3 +1,4 @@
+require_relative 'tuning'
 require_relative 'compute'
 require_relative 'weights'
 require_relative 'graph_prefill'
@@ -91,16 +92,24 @@ module Citron
           Compute.check(Compute.add_kernel(ctx, shader, shader.bytesize))
         end
         shader = File.binread(shader_path('tile_matvec'))
+        @tuning = Tuning.for(Compute.device_name(ctx))
+        loader = @tuning[:matvec_wave] == 64 ? :add_variant : variant_loader('tile_matvec')
+        @matvec_kernels = {}
         @variants.each do |formats,id|
           set_masks&.call(id)
-          Compute.check(Compute.public_send(variant_loader('tile_matvec'),ctx,shader,shader.bytesize,2,formats.pack('L2')))
+          Compute.check(Compute.public_send(loader,ctx,shader,shader.bytesize,3,(formats+[@tuning[:matvec_lanes]]).pack('L3')))
+          @matvec_kernels[id] = [formats.first, @tuning[:matvec_lanes]]
         end
         unless @prompt_kernels.empty?
           binaries = {}
           @prompt_kernels.each do |(k,formats),id|
             set_masks&.call(id)
             code = binaries[k] ||= File.binread(shader_path(k))
-            status = if formats
+            status = if formats && k == 'tile_prompt'
+                       # Eight tokens per weight tile, as in verification.
+                       @matvec_kernels[id] = [formats.first, @tuning[:verify_lanes]]
+                       Compute.public_send(variant_loader(k),ctx,code,code.bytesize,3,(formats+[@tuning[:verify_lanes]]).pack('L3'))
+                     elsif formats
                        Compute.public_send(variant_loader(k),ctx,code,code.bytesize,2,formats.pack('L2'))
                      elsif %w[prompt_attention qwen4_delta_wave qwen4_scores_matrix qwen4_small_wmma qwen4_hc_wmma qwen4_dense_wmma qwen4_sparse_matrix qwen4_sparse_gated qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt].include?(k)
                        Compute.add_matrix_kernel(ctx, code, code.bytesize, 0)
@@ -207,11 +216,7 @@ module Citron
 
     def record_scalar_grids(ctx)
       @dispatches.each do |kernel,groups,params,independent|
-        if independent
-          Compute.record_grid_unjoined(ctx,kernel,params.pack('L16'),groups,1,1)
-        else
-          record_grid(ctx,kernel,params.pack('L16'),groups,1)
-        end
+        record_grid(ctx,kernel,params.pack('L16'),groups,1,independent)
       end
     end
 
@@ -231,11 +236,25 @@ module Citron
     # does not read its output, and that dispatch's barrier covers both.
     def record_grid(ctx, kernel, params, groups, batch, independent = false)
       x, depth = groups
+      x = matvec_groups(kernel, x)
       if independent
         Compute.record_grid_unjoined(ctx, kernel, params, x, batch, depth || 1)
       else
         Compute.record_grid(ctx, kernel, params, x, batch, depth || 1)
       end
+    end
+
+    # Projection grids (tile_matvec, tile_prompt) are built for four long rows per
+    # 128-thread workgroup; scale them to the tuned lanes per row. Short rows
+    # (8 or 16 lanes) keep theirs.
+    def matvec_groups(kernel, groups)
+      first, lanes = @matvec_kernels&.[](kernel)
+      return groups unless lanes && lanes != 32 && (first & (512|1024)).zero?
+      rows = groups * 4
+      per_group = 128 / lanes
+      # The kernel has no row bound (callers use its rows operand differently).
+      raise ArgumentError, "tuned matvec shape #{@tuning} does not divide #{rows} rows" unless (rows % per_group).zero?
+      rows / per_group
     end
 
     def select_output(greedy)

@@ -77,9 +77,10 @@ void citron_workspace_masks(Compute *c, uint32_t private_mask, uint32_t shared_m
 }
 
 static int add_pipeline(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values, int wave32) {
-    if (c->pipeline_count == sizeof(c->pipelines)/sizeof(c->pipelines[0]) || count > 2) return VK_ERROR_TOO_MANY_OBJECTS;
-    VkSpecializationMapEntry entries[4] = {{0,0,4},{1,4,4}};
-    uint32_t data[4] = {0};
+    // values: constants 0 and 1 (formats), then optionally 4 (a tuned shape).
+    if (c->pipeline_count == sizeof(c->pipelines)/sizeof(c->pipelines[0]) || count > 3) return VK_ERROR_TOO_MANY_OBJECTS;
+    VkSpecializationMapEntry entries[5] = {{0,0,4},{1,4,4},{4,8,4}};
+    uint32_t data[5] = {0};
     if (count) memcpy(data, values, count*sizeof(*data));
     if (c->workspace_bytes) {
         entries[count] = (VkSpecializationMapEntry){2, count*4, 4};
@@ -349,6 +350,9 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     CHECK(vkBeginCommandBuffer(c->cmd, &begin));
     c->profile_mode = getenv("CITRON_PROFILE_PROMPT") ? 1 : 0;
+    // Time one extra prompt schedule instead, e.g. a PrefillPacer width (mode 25-29).
+    const char *schedule = getenv("CITRON_PROFILE_PROMPT_MODE");
+    if (schedule) c->profile_mode = atoi(schedule);
     const char *width = getenv("CITRON_PROFILE_VERIFY_WIDTH");
     if (width) {
         // Match Qwen4VerifierGraph::WIDTH_MODES for the recorded windows.
