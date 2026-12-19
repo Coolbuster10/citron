@@ -1,6 +1,7 @@
 require 'json'
 require 'securerandom'
 require_relative 'sampling'
+require_relative 'image_fetch'
 
 module Citron
   # Text turns, images and function calls in the Qwen4 GGUF chat template.
@@ -17,7 +18,10 @@ module Citron
     # The bytes of each image in the last prompt, in order of appearance.
     attr_reader :images
 
-    def initialize(messages, tools, choice)
+    # images: false when the model cannot see images; their parts (and other
+    # attachments) then become a note, so a conversation can go on without them.
+    def initialize(messages, tools, choice, images: true)
+      @see_images = images
       raise ArgumentError, 'messages must be a nonempty array' unless messages.is_a?(Array) && !messages.empty?
       raise ArgumentError, 'tool_choice must be auto or none' unless %w[auto none].include?(choice)
       raise ArgumentError, 'tools must be an array' unless tools.is_a?(Array)
@@ -48,8 +52,11 @@ module Citron
         content = msg['content']
         if content.is_a?(Array)
           content = content.map do |part|
-            raise ArgumentError, 'expected a text or image content part' unless part.is_a?(Hash) && %w[text image_url].include?(part['type'])
+            raise ArgumentError, 'expected a text or image content part' unless part.is_a?(Hash)
             next plain(part['text']) if part['type'] == 'text'
+            unless part['type'] == 'image_url' && @see_images
+              next plain("[#{part['type'] || 'attachment'} omitted: this model can't see images or files]")
+            end
             @images << image_bytes(part['image_url'])
             IMAGE
           end.join
@@ -136,6 +143,8 @@ module Citron
         param = /\A<parameter=([^>\n]+)>\n?(.*?)\n?<\/parameter>\s*/m.match(rest)
         return unless param
         key, val = param.captures
+        # Spaces around a one-line value are layout ("<parameter=q> text </parameter>").
+        val = val.strip unless val.include?("\n")
         schema = properties[key]
         if schema.is_a?(Hash) && schema['type'] && schema['type'] != 'string'
           begin
@@ -166,11 +175,13 @@ module Citron
       text.empty? ? text.b : OPEN + text.b + CLOSE
     end
 
-    # Images arrive inline as data URLs: the server fetches nothing.
+    # Images arrive inline as data URLs, or as http(s) URLs of public hosts.
     def image_bytes(image)
       url = image.is_a?(Hash) ? image['url'] : image
-      match = %r{\Adata:image/[\w.+-]+;base64,(.*)\z}m.match(url.to_s)
-      raise ArgumentError, 'expected an image as a base64 data URL' unless match
+      raise ArgumentError, 'expected an image URL' unless url.is_a?(String)
+      return ImageFetch.fetch(url) if url.match?(%r{\Ahttps?://}i)
+      match = %r{\Adata:image/[\w.+-]+;base64,(.*)\z}m.match(url)
+      raise ArgumentError, 'expected an image as a base64 data URL or an http(s) URL' unless match
       match[1].unpack1('m')   # Base64.decode64 without the base64 gem
     end
 

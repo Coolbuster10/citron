@@ -161,6 +161,78 @@ class PromptCacheTest < Minitest::Test
     cache.cached_tokens
   end
 
+
+  # Each open builds a fresh target; the first `losses` prefills report a lost device
+  # (or, with fault: InvalidOutput, unusable GPU output).
+  def with_losing_cache(losses, broken_rebuild: false, fault: Citron::Compute::DeviceLost)
+    opens = 0
+    cache = Citron::PromptCache.new(nil,nil,32768)
+    open = lambda do |*, **, &ready|
+      opens += 1
+      raise 'Vulkan returned -3' if broken_rebuild && opens == 2
+      target = Target.new
+      target.define_singleton_method(:prefill) do |ids,**options,&block|
+        if losses.positive?
+          losses -= 1
+          raise fault, 'simulated fault'
+        end
+        super(ids,**options,&block)
+      end
+      ready.call(target)
+    end
+    Citron::Qwen4Verifier.stub(:open, open) { yield cache, -> { opens } }
+  ensure
+    cache.close
+  end
+
+  def test_device_loss_rebuilds_and_retries_once
+    with_losing_cache(1) do |cache, opens|
+      capture_io { assert_equal 0,warm(cache,[1,2,3]) }
+      assert_equal [1,2],[cache.device_losses,opens.call]
+      assert_nil cache.gpu_error
+      assert_equal 2,warm(cache,[1,2,3,4])
+    end
+  end
+
+  def test_invalid_output_rebuilds_retries_once_and_is_counted_apart
+    with_losing_cache(1, fault: Citron::Compute::InvalidOutput) do |cache, opens|
+      _, log = capture_io { assert_equal 0,warm(cache,[1,2,3]) }
+      assert_equal [0,1,2],[cache.device_losses,cache.invalid_outputs,opens.call]
+      assert_match(/GPU output invalid \(1 since start\).*retrying the request/m, log)
+    end
+    with_losing_cache(2, fault: Citron::Compute::InvalidOutput) do |cache, _|
+      capture_io { assert_raises(Citron::Compute::InvalidOutput) { warm(cache,[1,2,3]) } }
+      assert_equal 2, cache.invalid_outputs
+    end
+  end
+
+  def test_candidate_rows_are_checked
+    good = [7, 1.5, 3, -Float::INFINITY].pack('L<eL<e')
+    Citron::Compute.check_candidates([good], 10, 'target')   # no error
+    [[12, 1.0], [7, Float::NAN], [7, -Float::INFINITY]].each do |id, logit|
+      assert_raises(Citron::Compute::InvalidOutput) { Citron::Compute.check_candidates([[id, logit].pack('L<e')], 10, 'target') }
+    end
+    assert_raises(Citron::Compute::InvalidOutput) { Citron::Compute.check_candidates([good, [3, 2.0, 1, Float::NAN].pack('L<eL<e')], 10, 'x') }
+  end
+
+  def test_second_device_loss_fails_the_request_but_leaves_a_working_device
+    with_losing_cache(2) do |cache, opens|
+      capture_io { assert_raises(Citron::Compute::DeviceLost) { warm(cache,[1,2,3]) } }
+      assert_equal [2,3],[cache.device_losses,opens.call]
+      assert_nil cache.gpu_error
+      assert_equal 0,warm(cache,[1,2,3])
+    end
+  end
+
+  def test_failed_rebuild_is_reported_until_a_request_succeeds
+    with_losing_cache(1, broken_rebuild: true) do |cache, _|
+      capture_io { assert_raises(RuntimeError) { warm(cache,[1,2,3]) } }
+      assert_match(/rebuild failed/,cache.gpu_error)
+      assert_equal 0,warm(cache,[1,2,3])
+      assert_nil cache.gpu_error
+    end
+  end
+
   def test_wide_cached_graph_keeps_large_tails_after_a_short_first_request
     [31,511,1025,3969].each do |tokens|
       modes = Citron::Qwen4PromptGraph.tail_modes(4096,tokens)

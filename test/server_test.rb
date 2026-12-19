@@ -1,6 +1,7 @@
 require 'minitest/autorun'
 require 'minitest/mock'
 require 'stringio'
+require 'tmpdir'
 require_relative '../lib/citron/server'
 
 class ServerTest < Minitest::Test
@@ -13,21 +14,36 @@ class ServerTest < Minitest::Test
     end
   end
 
+  # What the server reads of a ServedModel.
+  Model = Struct.new(:name, :aliases, :reasoning, :draft, :capacity, :vocab, :specials, :mmproj, :tool_start, :tool_end,
+                     :end_thinking, :path, :gguf, :governor, :ngram, :images) do
+    def names = [name, *aliases]
+    def vision? = !mmproj.nil?
+    def release; end
+  end
+
+  def model(name, aliases: [], draft: nil)
+    Model.new(name, aliases, 'off', draft, 128, :vocab, [], nil, nil, nil, nil, "#{name}.gguf",
+              Struct.new(:metadata).new({}), draft && Object.new)
+  end
+
   def setup
     @server = Citron::Server.allocate
-    @server.instance_variable_set(:@capacity, 128)
-    @server.instance_variable_set(:@name, 'test-model')
-    @server.instance_variable_set(:@reasoning, 'off')
+    @model = model('test-model')
+    @server.instance_variable_set(:@models, [@model])
+    @server.instance_variable_set(:@resident, @model)
+    @server.instance_variable_set(:@strict, false)
     @server.instance_variable_set(:@seed, 1)
     @server.instance_variable_set(:@sampling_options, {})
     @server.instance_variable_set(:@slot, Mutex.new)
-    @server.instance_variable_set(:@specials, [])
     @cache = Struct.new(:cached_tokens).new(0)
     @cache.define_singleton_method(:generate) { }
+    @cache.define_singleton_method(:draft_stats) { nil }
     @server.instance_variable_set(:@cache, @cache)
   end
 
-  def request(data, path = '/v1/chat/completions', pieces: [])
+  # emitted: the generated token ids (indices into pieces; default each piece once).
+  def request(data, path = '/v1/chat/completions', pieces: [], emitted: nil)
     res = Response.new(200)
     req = Request.new(path, 'POST', JSON.generate(data))
     Citron::Vocab.stub(:tokens,[11,12]) do
@@ -36,7 +52,7 @@ class ServerTest < Minitest::Test
           yield sampling, seed, limit if block_given?
           timings.start_prompt(ids.size - @cache.cached_tokens - (limit.zero? ? 1 : 0), @cache.cached_tokens)
           timings.finish_prompt
-          pieces.each_index(&emit) unless limit.zero?
+          (emitted || pieces.each_index.to_a).each(&emit) unless limit.zero?
         end
         @cache.stub(:generate, generate) do
           @server.handle(req,res)
@@ -52,7 +68,7 @@ class ServerTest < Minitest::Test
   end
 
   def test_request_overrides_server_defaults_for_one_turn
-    @server.instance_variable_set(:@reasoning, 'low')
+    @model.reasoning = 'low'
     @server.instance_variable_set(:@sampling_options, {temperature: 0.6, min_p: 0.1})
     @server.instance_variable_set(:@seed, 23)
     @server.instance_variable_set(:@max_output_tokens, 12)
@@ -163,7 +179,7 @@ class ServerTest < Minitest::Test
       assert_in_delta 2_000.0 / final['predicted_ms'], final['predicted_per_second']
       assert_in_delta 1_000.0 / final['prompt_ms'], final['prompt_per_second']
     end
-    assert_match(/prefill 1 tokens .*1 cached; decode 3 tokens/, log)
+    assert_match(/Request done: prompt 2 tokens \(1 cached\) .*generated 3 tokens .*model test-model, draft off/, log)
   end
 
   def test_prompt_and_function_call
@@ -207,8 +223,7 @@ class ServerTest < Minitest::Test
   end
 
   def test_streamed_tool_call_uses_openai_delta
-    @server.instance_variable_set(:@tool_start, 0)
-    @server.instance_variable_set(:@tool_end, 2)
+    @model.tool_start, @model.tool_end = 0, 2
     data = {messages:[{role:'user',content:'Look it up.'}], stream:true,
             tools:[{type:'function',function:{name:'lookup'}}]}
     status, body = request(data, pieces:['',"<function=lookup>\n</function>",''])
@@ -224,10 +239,8 @@ class ServerTest < Minitest::Test
   # After a tool result the model may call a tool straight from its reasoning,
   # without </think>. The call must still be parsed, and it ends the reasoning.
   def test_tool_call_straight_from_reasoning
-    @server.instance_variable_set(:@reasoning, 'high')
-    @server.instance_variable_set(:@tool_start, 1)
-    @server.instance_variable_set(:@tool_end, 3)
-    @server.instance_variable_set(:@end_thinking, 9)
+    @model.reasoning = 'high'
+    @model.tool_start, @model.tool_end, @model.end_thinking = 1, 3, 9
     tools = [{type:'function',function:{name:'lookup',parameters:{type:'object',properties:{q:{type:'string'}}}}}]
     pieces = ['Let me look.','',"\n<function=lookup>\n<parameter=q>\nessay\n</parameter>\n</function>\n",'']
     [false, true].each do |stream|
@@ -268,8 +281,13 @@ class ServerTest < Minitest::Test
       assert_equal 400,status
       assert_equal 'invalid_request_error',JSON.parse(body).dig('error','type')
     end
+    # One --model serves any requested name (as llama-server does) unless CITRON_STRICT_MODEL is set.
+    assert_equal 200, request({model:'absent',prompt:'x',max_tokens:1},'/v1/completions').first
+    ENV['CITRON_STRICT_MODEL'] = '1'
     status,_ = request({model:'absent',prompt:'x'},'/v1/completions')
     assert_equal 404,status
+  ensure
+    ENV.delete('CITRON_STRICT_MODEL')
   end
 
   def test_requests_without_a_seed_sample_with_their_own
@@ -283,5 +301,296 @@ class ServerTest < Minitest::Test
     assert_equal 4, seeds.uniq.size
     request({messages: [{role: 'user', content: 'Hi'}], seed: 7}, pieces: ['x']) { |_, s, _| seeds << s }
     assert_equal 7, seeds.last
+  end
+
+  def test_health_reports_a_gpu_that_could_not_be_rebuilt
+    error = nil
+    @cache.define_singleton_method(:gpu_error) { error }
+    @cache.define_singleton_method(:device_losses) { 1 }
+    @cache.define_singleton_method(:invalid_outputs) { 2 }
+    get = lambda do
+      res = Response.new(200)
+      @server.handle(Request.new('/health','GET',''),res)
+      [res.status,JSON.parse(res.body)]
+    end
+    assert_equal [200,{'status'=>'ok','device_losses'=>1,'invalid_outputs'=>2,'model'=>'test-model'}],get.call
+    error = 'GPU device lost and the rebuild failed: Vulkan returned -3'
+    status,body = get.call
+    assert_equal [503,'error',error],[status,body['status'],body.dig('error','message')]
+  end
+
+  # With a config: names and aliases route, unknown names are refused, and a request
+  # for another model unloads the resident one before loading it.
+  def test_config_routes_names_and_swaps_one_resident_model
+    a, b = model('qwen4', aliases: ['base'], draft: 'd.gguf'), model('qwen4-swift', draft: 'd.gguf')
+    @server.instance_variable_set(:@models, [a, b])
+    @server.instance_variable_set(:@strict, true)
+    @server.instance_variable_set(:@cache_options, {})
+    @server.instance_variable_set(:@resident, nil)   # a config server starts with nothing loaded
+    @server.instance_variable_set(:@cache, nil)
+    events = []
+    built = lambda do |_gguf, _vocab, _capacity, governor:, **|
+      cache = Struct.new(:cached_tokens).new(0)
+      cache.define_singleton_method(:prepare) { |*| events << [:load, governor] }
+      cache.define_singleton_method(:close) { events << :close }
+      cache.define_singleton_method(:gpu_error) { nil }
+      cache.define_singleton_method(:draft_stats) { nil }
+      cache.define_singleton_method(:device_losses) { 0 }
+      cache.define_singleton_method(:invalid_outputs) { 0 }
+      cache.define_singleton_method(:generate) { |_ids, _limit, timings:, **| timings.start_prompt(1,0); timings.finish_prompt }
+      cache
+    end
+    get = ->(path) { res = Response.new(200); @server.handle(Request.new(path,'GET',''),res); [res.status, JSON.parse(res.body)] }
+    assert_equal %w[qwen4 base qwen4-swift], get.('/v1/models')[1]['data'].map { |m| m['id'] }
+    assert_equal 200, get.('/v1/models/base')[0]
+    assert_equal 404, get.('/v1/models/absent')[0]
+    Citron::PromptCache.stub(:new, built) do
+      capture_io do
+        assert_equal 404, request({model:'absent',prompt:'x'},'/v1/completions')[0]
+        assert_equal 200, request({model:'qwen4-swift',prompt:'x'},'/v1/completions')[0]
+        assert_equal 200, request({model:'base',prompt:'x'},'/v1/completions')[0]
+        assert_equal 200, request({prompt:'x'},'/v1/completions')[0]   # no name: the resident model
+      end
+    end
+    assert_equal [[:load, b.governor], :close, [:load, a.governor]], events
+    assert_equal 'qwen4', get.('/health')[1]['model']
+  end
+
+  def test_config_file_resolves_paths_and_rejects_mistakes
+    Dir.mktmpdir do |dir|
+      file = File.join(dir, 'models.json')
+      write = ->(data) { File.write(file, JSON.generate(data)) }
+      made = []
+      Citron::ServedModel.stub(:new, ->(**args) { made << args; model(args[:name], aliases: args[:aliases]) }) do
+        write.({models_dir: 'm', idle_unload_minutes: 5, models: [{name: 'a', model: 'a.gguf', draft: '/d.gguf', aliases: ['x']}]})
+        models, idle = Citron::ServedModel.config(file)
+        assert_equal 5, idle
+        assert_equal [File.join(dir, 'm', 'a.gguf'), '/d.gguf', nil], made.first.values_at(:path, :draft, :mmproj)
+        write.({models: [{name: 'a', model: 'a.gguf', temperature: 1}]})
+        assert_raises(ArgumentError) { Citron::ServedModel.config(file) }
+        write.({models: [{name: 'a', model: 'a.gguf'}, {name: 'b', model: 'b.gguf', aliases: ['a']}]})
+        assert_match(/duplicate model names a/, assert_raises(ArgumentError) { Citron::ServedModel.config(file) }.message)
+        write.({models: []})
+        assert_raises(ArgumentError) { Citron::ServedModel.config(file) }
+      end
+    end
+  end
+
+  # OpenCode and Pi send several tool calls in one turn, with long arguments.
+  def test_streams_parallel_tool_calls_with_long_arguments
+    @model.tool_start, @model.tool_end = 0, 2
+    long = 'x' * 20_000
+    pieces = ['', "<function=read>\n<parameter=path>\na.rb\n</parameter>\n</function>", '',
+              "<function=write>\n<parameter=path>\nb.rb\n</parameter>\n<parameter=content>\n#{long}\n</parameter>\n</function>"]
+    tools = %w[read write].map { |n| {type:'function',function:{name:n,parameters:{properties:{path:{type:'string'},content:{type:'string'}}}}} }
+    status, body = request({messages:[{role:'user',content:'Edit.'}], stream:true, tools:tools}, pieces:pieces, emitted:[0,1,2,0,3,2])
+    assert_equal 200,status
+    calls = body.scan(/^data: (\{.*\})$/).flatten.map { |l| JSON.parse(l) }.flat_map { |e| e.dig('choices',0,'delta','tool_calls') || [] }
+    assert_equal [0,1], calls.map { |c| c['index'] }
+    assert_equal %w[read write], calls.map { |c| c.dig('function','name') }
+    assert_equal({'path'=>'b.rb','content'=>long}, JSON.parse(calls[1].dig('function','arguments')))
+    assert_equal 2, calls.map { |c| c['id'] }.uniq.size
+  end
+
+  def test_reasoning_effort_from_request_or_template_kwargs
+    efforts = []
+    [[{reasoning_effort:'low'}, 'low'], [{chat_template_kwargs:{reasoning_effort:'xhigh'}}, 'xhigh'],
+     [{reasoning_effort:'minimal'}, 'off'], [{reasoning_effort:'medium', chat_template_kwargs:{reasoning_effort:'low'}}, 'high'],
+     [{chat_template_kwargs:{enable_thinking:false}}, 'off']].each do |params, expected|
+      request({messages:[{role:'user',content:'Hi'}]}.merge(params)) { |sampling,_,_| efforts << [sampling.instance_variable_get(:@reasoning), expected] }
+    end
+    efforts.each { |got, expected| assert_equal expected, got }
+    assert_equal 400, request({messages:[{role:'user',content:'Hi'}], reasoning_effort:'extreme'})[0]
+  end
+
+  # llm watch parses this line with FastFlowLM's pattern (FLM_RE in ~/.local/bin/llm).
+  def test_request_line_matches_the_fastflowlm_format
+    flm = /Request done: prompt (\d+) tokens(?: \((\d+) cached\))? \(prefill ([\d.]+) s(?:, ([\d.]+) tok\/s)?\), generated (\d+) tokens \(decode ([\d.]+) s(?:, ([\d.]+) tok\/s)?\)(?:, kv (\d+)\/(\d+))?/
+    stats = {cache_n: 2540, prompt_ms: 1234.0, prompt_per_second: 277.9, predicted_n: 64, predicted_ms: 2100.0, predicted_per_second: 30.0}
+    line = @server.send(:request_line, 'chatcmpl-1', @model, 2600, stats, {proposed: 237, accepted: 144})
+    assert_equal %w[2600 2540 1.23 277.9 64 2.10 30.0 128 128], flm.match(line).captures
+    assert_match(/, model test-model, draft on, accepted 144\/237 \(61%\), id chatcmpl-1\z/, line)
+    assert_match(/draft off/, @server.send(:request_line, 'x', @model, 10, stats, nil))
+  end
+
+  def test_anthropic_request_becomes_a_chat_request
+    data = {'max_tokens' => 64, 'system' => [{'type' => 'text', 'text' => 'x-anthropic-billing-header: cch=1234;'},
+                                             {'type' => 'text', 'text' => 'Be brief.', 'cache_control' => {}}],
+            'thinking' => {'type' => 'enabled', 'budget_tokens' => 1024},
+            'tools' => [{'name' => 'read', 'description' => 'Read', 'input_schema' => {'type' => 'object', 'properties' => {'path' => {'type' => 'string'}}}}],
+            'messages' => [
+              {'role' => 'user', 'content' => [{'type' => 'image', 'source' => {'type' => 'base64', 'media_type' => 'image/png', 'data' => 'AAAA'}},
+                                               {'type' => 'text', 'text' => 'Look.'}]},
+              {'role' => 'assistant', 'content' => [{'type' => 'thinking', 'thinking' => 'hm', 'signature' => 'x'},
+                                                    {'type' => 'tool_use', 'id' => 'toolu_1', 'name' => 'read', 'input' => {'path' => 'a'}}]},
+              {'role' => 'user', 'content' => [{'type' => 'tool_result', 'tool_use_id' => 'toolu_1', 'content' => [{'type' => 'text', 'text' => 'data'}]},
+                                               {'type' => 'text', 'text' => 'And now?'}]}]}
+    chat = Citron::Anthropic.chat_request(data)
+    roles = chat['messages'].map { |m| m['role'] }
+    assert_equal %w[system user assistant tool user], roles
+    assert_equal 'Be brief.', chat['messages'][0]['content']
+    assert_equal 'data:image/png;base64,AAAA', chat['messages'][1]['content'][0].dig('image_url','url')
+    assert_equal [{'id'=>'toolu_1','type'=>'function','function'=>{'name'=>'read','arguments'=>'{"path":"a"}'}}], chat['messages'][2]['tool_calls']
+    assert_equal 'hm', chat['messages'][2]['reasoning_content']
+    assert_equal ['toolu_1', 'data'], chat['messages'][3].values_at('tool_call_id','content')
+    assert_equal ['low', 'read'], [chat['reasoning_effort'], chat['tools'][0].dig('function','name')]
+    assert_raises(ArgumentError) { Citron::Anthropic.chat_request(data.merge('max_tokens' => nil)) }
+  end
+
+  def test_anthropic_messages_reply_and_stream
+    @model.tool_start, @model.tool_end = 0, 2
+    pieces = ['', "<function=read>\n<parameter=path>\na.rb\n</parameter>\n</function>", '', 'Done.']
+    tools = [{name: 'read', input_schema: {type: 'object', properties: {path: {type: 'string'}}}}]
+    data = {model: 'test-model', max_tokens: 50, thinking: {type: 'disabled'}, tools: tools, messages: [{role: 'user', content: 'Read a.rb'}]}
+    status, body = request(data, '/v1/messages', pieces: pieces, emitted: [3])
+    reply = JSON.parse(body)
+    assert_equal [200, 'message', 'end_turn', [{'type'=>'text','text'=>'Done.'}]], [status, reply['type'], reply['stop_reason'], reply['content']]
+    assert_equal 2, reply.dig('usage','input_tokens')
+    status, body = request(data.merge(stream: true), '/v1/messages', pieces: pieces, emitted: [0,1,2])
+    events = body.scan(/^event: (\w+)\ndata: (\{.*\})$/).map { |type, json| [type, JSON.parse(json)] }
+    assert_equal %w[message_start content_block_start content_block_delta content_block_stop message_delta message_stop], events.map(&:first)
+    block = events[1][1]['content_block']
+    assert_equal ['tool_use', 'read'], block.values_at('type', 'name')
+    assert_equal({'path' => 'a.rb'}, JSON.parse(events[2][1].dig('delta','partial_json')))
+    assert_equal 'tool_use', events[4][1].dig('delta','stop_reason')
+    # Omitted thinking comes back through the signature, restoring the exact turn.
+    sig = Citron::Anthropic.signature('Let me check.')
+    turn = Citron::Anthropic.assistant_message([{'type' => 'thinking', 'thinking' => '', 'signature' => sig}])
+    assert_equal 'Let me check.', turn['reasoning_content']
+    assert_equal 'kept', Citron::Anthropic.assistant_message([{'type' => 'thinking', 'thinking' => 'kept', 'signature' => 'other'}])['reasoning_content']
+    status, body = request({model: 'test-model', messages: []}, '/v1/messages')
+    assert_equal [400, 'error', 'invalid_request_error'], [status, JSON.parse(body)['type'], JSON.parse(body).dig('error','type')]
+  end
+
+  def test_gpu_fault_mid_stream_ends_with_a_clear_error
+    fault = lambda do |_ids, _limit, timings:, **, &emit|
+      timings.start_prompt(1, 0)
+      timings.finish_prompt
+      emit.call(0)
+      raise Citron::Compute::InvalidOutput, 'bad logits'
+    end
+    @cache.stub(:generate, fault) do
+      Citron::Vocab.stub(:tokens, [11, 12]) do
+        Citron::Vocab.stub(:piece, ->(_, _) { 'one' }) do
+          res = Response.new(200)
+          capture_io do
+            @server.handle(Request.new('/v1/chat/completions', 'POST', JSON.generate(messages: [{role: 'user', content: 'Hi'}], stream: true)), res)
+            io = StringIO.new
+            res.body.call(io)
+            events = io.string.scan(/^data: (\{.*\})$/).flatten.map { |l| JSON.parse(l) }
+            assert_match(/GPU fault during generation \(bad logits\).*retry/, events.last.dig('error', 'message'))
+          end
+        end
+      end
+    end
+  end
+
+  # A tool call after a tool result, as Open WebUI's native function calling sends it: the
+  # model may call straight from its reasoning (no </think>), with an object argument and
+  # newlines or spaces between the tags. Every API must deliver a parsed call, not text.
+  TOOL_PIECES = ['<tool_call>', "\n<function=search_chats>\n<parameter=__labels>\n{\"running\": \"Searching\", \"completed\": \"Searched\"}\n</parameter>\n<parameter=query>\nLocal LLM essay\n</parameter>\n</function>\n",
+                 '</tool_call>', 'Let me search.', '</think>',
+                 ' <function=search_chats> <parameter=__labels> {"running": "Searching", "completed": "Searched"} </parameter> <parameter=query> Local LLM essay </parameter> </function> '].freeze
+  TOOL_CASES = {'call straight from reasoning' => [3,0,1,2], 'call after </think>, spaces' => [3,4,0,5,2],
+                'call after </think>, newlines' => [3,4,0,1,2]}.freeze
+
+  def tool_turn(api, stream, emitted)
+    @model.reasoning = 'high'
+    @model.tool_start, @model.tool_end, @model.end_thinking = 0, 2, 4
+    schema = {type: 'object', properties: {query: {type: 'string'}, __labels: {type: 'object'}}}
+    history = [{role: 'user', content: 'Find my essay.'}]
+    if api == :openai
+      tools = [{type: 'function', function: {name: 'search_chats', parameters: schema}}]
+      history += [{role: 'assistant', content: '', tool_calls: [{id: 'call_1', type: 'function', function: {name: 'search_chats', arguments: '{"query":"essay"}'}}]},
+                  {role: 'tool', tool_call_id: 'call_1', content: '[]'}]
+      status, body = request({messages: history, tools: tools, stream: stream}, pieces: TOOL_PIECES, emitted: emitted)
+      if stream
+        events = body.scan(/^data: (\{.*\})$/).flatten.map { |l| JSON.parse(l) }
+        deltas = events.map { |e| e.dig('choices',0,'delta') || {} }
+        calls = deltas.flat_map { |d| d['tool_calls'] || [] }.map { |c| [c.dig('function','name'), JSON.parse(c.dig('function','arguments'))] }
+        text = deltas.map { |d| d['content'].to_s + d['reasoning_content'].to_s }.join
+        finish = events.filter_map { |e| e.dig('choices',0,'finish_reason') }.last
+      else
+        message = JSON.parse(body).dig('choices',0,'message')
+        calls = (message['tool_calls'] || []).map { |c| [c.dig('function','name'), JSON.parse(c.dig('function','arguments'))] }
+        text = message['content'].to_s + message['reasoning_content'].to_s
+        finish = JSON.parse(body).dig('choices',0,'finish_reason')
+      end
+    else
+      tools = [{name: 'search_chats', input_schema: schema}]
+      history += [{role: 'assistant', content: [{type: 'tool_use', id: 'toolu_1', name: 'search_chats', input: {query: 'essay'}}]},
+                  {role: 'user', content: [{type: 'tool_result', tool_use_id: 'toolu_1', content: '[]'}]}]
+      status, body = request({model: 'test-model', max_tokens: 100, messages: history, tools: tools, stream: stream}, '/v1/messages',
+                             pieces: TOOL_PIECES, emitted: emitted)
+      if stream
+        events = body.scan(/^event: \w+\ndata: (\{.*\})$/).flatten.map { |l| JSON.parse(l) }
+        calls = events.select { |e| e.dig('content_block','type') == 'tool_use' }.map { |e| [e.dig('content_block','name'), nil] }
+        inputs = events.filter_map { |e| e.dig('delta','partial_json') }.map { |j| JSON.parse(j) }
+        calls = calls.zip(inputs).map { |(name,_),input| [name,input] }
+        text = events.map { |e| e.dig('delta','text').to_s + e.dig('delta','thinking').to_s }.join
+        finish = events.filter_map { |e| e.dig('delta','stop_reason') }.last
+      else
+        reply = JSON.parse(body)
+        calls = reply['content'].select { |b| b['type'] == 'tool_use' }.map { |b| [b['name'], b['input']] }
+        text = reply['content'].map { |b| b['text'].to_s + b['thinking'].to_s }.join
+        finish = reply['stop_reason']
+      end
+    end
+    [status, calls, text, finish]
+  end
+
+  TOOL_CASES.each do |name, emitted|
+    [[:openai, false], [:openai, true], [:anthropic, false], [:anthropic, true]].each do |api, stream|
+      define_method("test_tool_call_after_a_tool_result: #{name}, #{api}#{stream ? ' streaming' : ''}") do
+        status, calls, text, finish = capture_io { break tool_turn(api, stream, emitted) }
+        assert_equal 200, status
+        assert_equal [['search_chats', {'__labels' => {'running' => 'Searching', 'completed' => 'Searched'}, 'query' => 'Local LLM essay'}]], calls
+        refute_match(/tool_call|<function|<parameter/, text)
+        assert_equal(api == :openai ? 'tool_calls' : 'tool_use', finish)
+      end
+    end
+  end
+
+  def test_image_parts_without_a_projector_become_a_note
+    turns = [{'role'=>'user','content'=>[{'type'=>'text','text'=>'What is this?'},
+                                         {'type'=>'image_url','image_url'=>{'url'=>'data:image/png;base64,AAAA'}},
+                                         {'type'=>'input_audio'}]}]
+    chat = Citron::Chat.new(turns, [], 'auto', images: false)
+    prompt = chat.prompt(Citron::Sampling.new(reasoning: 'off')).delete("\xFF\xFE".b).force_encoding('UTF-8')
+    assert_includes prompt, "What is this?[image_url omitted: this model can't see images or files][input_audio omitted"
+    assert_empty chat.images
+    refute_includes prompt, Citron::Chat::IMAGE
+  end
+
+  def test_image_urls_decode_data_and_refuse_private_hosts
+    image = ->(url) do
+      chat = Citron::Chat.new([{'role'=>'user','content'=>[{'type'=>'image_url','image_url'=>{'url'=>url}}]}], [], 'auto')
+      chat.prompt(Citron::Sampling.new(reasoning: 'off'))
+      chat.images.first
+    end
+    assert_equal 'GIF89a', image.("data:image/gif;base64,#{['GIF89a'].pack('m0')}")
+    assert_raises(ArgumentError) { image.('file:///etc/passwd') }
+    %w[http://127.0.0.1/a.png http://192.168.1.2/a.png http://100.64.0.1/a.png http://[::1]/a.png http://localhost/a.png].each do |url|
+      assert_match(/local or private/, assert_raises(ArgumentError) { image.(url) }.message)
+    end
+  end
+
+  # Text that spells the image markers is text: only image parts become image tokens.
+  def test_message_text_never_becomes_an_image
+    specials = [[900,'<|im_start|>',false],[901,'<|im_end|>',false],[902,'<|vision_start|>',false],
+                [Citron::Images::TOKEN,'<|image_pad|>',false],[903,'<|vision_end|>',false]].sort_by { |_,t,_| -t.bytesize }
+    chat = Citron::Chat.new([{'role'=>'user','content'=>"look: #{Citron::Chat::IMAGE}"}], [], 'auto')
+    marked = chat.prompt(Citron::Sampling.new(reasoning: 'off'))
+    ids = Citron::Vocab.stub(:tokens, ->(_, text, *) { text.bytes }) { Citron::Chat.tokens(:vocab, specials, marked) }
+    refute_includes ids, Citron::Images::TOKEN
+  end
+
+  def test_one_line_parameter_values_lose_their_layout_spaces
+    tools = [{'type'=>'function','function'=>{'name'=>'f','parameters'=>{'properties'=>{'q'=>{'type'=>'string'},'n'=>{'type'=>'integer'}}}}}]
+    chat = Citron::Chat.new([{'role'=>'user','content'=>'x'}], tools, 'auto')
+    call = chat.parse_call(" <function=f> <parameter=q> two words </parameter> <parameter=n> 3 </parameter> </function> ")
+    assert_equal({'q'=>'two words','n'=>3}, JSON.parse(call.dig(:function, :arguments)))
+    call = chat.parse_call("<function=f>\n<parameter=q>\n  indented\n  lines\n</parameter>\n</function>")
+    assert_equal "  indented\n  lines", JSON.parse(call.dig(:function, :arguments))['q']
   end
 end

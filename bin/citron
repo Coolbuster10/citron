@@ -4,6 +4,8 @@ require 'optparse'
 require_relative '../lib/citron/sampling'
 
 model = nil
+config = nil
+context_set = false
 limit = nil
 context_size = 262_144
 gpu_index = nil
@@ -15,7 +17,7 @@ looped = nil
 generation_options = {}
 request_defaults = {}
 parser = OptionParser.new do |opts|
-  opts.banner = "Usage: citron --model PATH [options] < PROMPT.txt\n       citron --listen [ENDPOINT] --model PATH [options]"
+  opts.banner = "Usage: citron --model PATH [options] < PROMPT.txt\n       citron --listen [ENDPOINT] --model PATH [options]\n       citron --listen [ENDPOINT] --config MODELS.json [options]"
   opts.on('--listen [ENDPOINT]', 'Serve HTTP on PORT or HOST:PORT (default 127.0.0.1:8080)') do |endpoint|
     listen = true
     if endpoint
@@ -34,7 +36,8 @@ parser = OptionParser.new do |opts|
     end
   end
   opts.on('--model PATH', 'Target GGUF (first shard, required)') { |path| model = path }
-  opts.on('--context-size N', Integer, 'Context capacity in tokens (default 262144)') { |n| context_size = n }
+  opts.on('--context-size N', Integer, 'Context capacity in tokens (default 262144)') { |n| context_size, context_set = n, true }
+  opts.on('--config FILE', 'Serve the models listed in a JSON file, one resident at a time (with --listen)') { |file| config = file }
   opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 Radeon)') do |index|
     raise OptionParser::InvalidArgument, 'GPU index must be nonnegative' if index.negative?
     gpu_index = index
@@ -63,7 +66,7 @@ parser = OptionParser.new do |opts|
   opts.on('--cache-storage MODE', %w[file ram], 'Prompt cache storage: file or ram (default ram)') do |v|
     server_options[:cache_storage] = v.to_sym
   end
-  opts.on('--cache-size MIB', Integer, 'Prompt cache budget in MiB (default 1024)') do |v|
+  opts.on('--cache-size MIB', '--cache-ram MIB', Integer, 'Prompt cache budget in MiB (default 1024)') do |v|
     raise OptionParser::InvalidArgument, 'cache-size must be nonnegative' if v.negative?
     server_options[:cache_ram] = v
   end
@@ -86,7 +89,15 @@ begin
 rescue OptionParser::ParseError, ArgumentError => e
   abort "#{e.message}\n#{parser}"
 end
-abort "missing required option: --model PATH\n#{parser}" unless model
+if config
+  abort '--config needs --listen' unless listen
+  if model || draft || context_set || server_options.key?(:mmproj) || server_options.key?(:model_id) || request_defaults.key?(:reasoning)
+    abort '--config replaces --model, --draft, --mmproj, --model-id, --context-size and --reasoning (set them per model in the file)'
+  end
+  abort "#{config} is not a file" unless File.file?(config)
+else
+  abort "missing required option: --model PATH\n#{parser}" unless model
+end
 abort parser.to_s unless ARGV.empty?
 abort '--max-output-tokens must be positive' if limit && !limit.positive?
 abort '--context-size must be positive' unless context_size.positive?
@@ -96,7 +107,8 @@ begin
     abort 'Stdin generation options cannot be used with --listen' unless generation_options.empty?
     abort 'draft file not found' if draft && !File.file?(draft)
     require_relative '../lib/citron/server'
-    Citron::Server.listen(model, context_size: context_size, gpu_index: gpu_index, draft: draft, looped: looped, langfix: langfix, max_output_tokens: limit, **request_defaults, **server_options) do |server|
+    models = config ? {config: config} : {context_size: context_size, draft: draft}
+    Citron::Server.listen(model, **models, gpu_index: gpu_index, looped: looped, langfix: langfix, max_output_tokens: limit, **request_defaults, **server_options) do |server|
       %w[INT TERM].each { |signal| trap(signal) { server.shutdown } }
     end
   else
