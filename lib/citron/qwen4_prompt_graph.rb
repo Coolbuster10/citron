@@ -78,24 +78,34 @@ module Citron
     attr_writer :reference
     attr_reader :scratch_bytes, :tail_modes
 
+    # Widths of the reusable full-size schedules in slots 25-30.
+    SLOTS = ->(batch) { [[batch-128,25],[1024,26],[256,27],[2048,28],[512,29],[128,30]] }
+
     # Record a full-size matrix schedule for the aligned part of a known
     # remainder. The final short schedule consumes real tokens only.
-    def self.tail_modes(batch, tokens=nil, cached:false)
+    # ladder: record every slot narrower than the batch, whatever the prompt, so
+    # PrefillPacer can keep each GPU job short (integrated GPUs share the GPU
+    # with the desktop compositor).
+    def self.tail_modes(batch, tokens=nil, cached:false, ladder:false)
       bulk = tokens ? (tokens%batch)/128*128 : (batch >= 1024 ? 512 : 0)
       short = tokens ? tokens%batch%32 : 0
       modes = [[bulk,20],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
-      return modes unless batch == 4096 && tokens
-      # A cached graph outlives its first prompt. Keep the largest aligned
-      # remainder and progressively smaller tiles to avoid repeated 32-row runs.
-      modes.concat([[batch-128,25],[1024,26],[256,27]])
-      # Keep every aligned remainder on matrix kernels, without changing the
-      # short schedules or recording extra commands for one-shot generation.
-      modes.concat([[2048,28],[512,29],[128,30]]) if cached
+      if ladder
+        modes.concat(SLOTS.(batch).select { |width,_| width>1 && width<batch })
+      else
+        return modes unless batch == 4096 && tokens
+        # A cached graph outlives its first prompt. Keep the largest aligned
+        # remainder and progressively smaller tiles to avoid repeated 32-row runs.
+        modes.concat(SLOTS.(batch).first(3))
+        # Keep every aligned remainder on matrix kernels, without changing the
+        # short schedules or recording extra commands for one-shot generation.
+        modes.concat(SLOTS.(batch).last(3)) if cached
+      end
       modes.uniq(&:first).sort_by { |width,_| -width }
     end
 
-    def initialize(model,layers,capacity,batch:,prompt_tokens:nil,cached:false,adapter:nil,pass:0,**options)
-      @tail_modes = self.class.tail_modes(batch,prompt_tokens,cached:cached)
+    def initialize(model,layers,capacity,batch:,prompt_tokens:nil,cached:false,ladder:false,adapter:nil,pass:0,**options)
+      @tail_modes = self.class.tail_modes(batch,prompt_tokens,cached:cached,ladder:ladder)
       @shared_scratch = batch >= 1024 && !layers.empty?
       @retain_output = adapter && (layers.last == 11 || (layers.last == 27 && pass < 2))
       if pass.positive?
@@ -139,6 +149,12 @@ module Citron
         args = [phase,*@bridge_args].pack('L*').ljust(64, "\0")
         Compute.record_grid(ctx,@bridge_kernel,args,groups,width,1)
       end
+    end
+
+    # GPU times of the last run of one recorded prompt schedule (1, or a tail mode).
+    public def schedule_times(ctx, mode)
+      width, base, params, dispatches = mode == 1 ? [@batch, @prompt_base, @prompt_params, @prompt_dispatches] : @tails.fetch(mode)
+      prompt_times(ctx, base, params, @split_dispatches&.[](width) || dispatches)
     end
 
     def build_tail_schedules

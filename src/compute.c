@@ -465,6 +465,21 @@ void *citron_mapped(Compute *c) { return c->mapped; }
 const char *citron_device_name(Compute *c) { return c->name; }
 int citron_integrated(Compute *c) { return c->integrated; }
 
+/* Whether the GPU citron_create would pick for gpu_index is integrated (1) or not
+ * (0), or -1 if none can be picked: graphs choose what to record before any context. */
+int citron_probe_integrated(int gpu_index) {
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
+    VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+    VkInstance instance;
+    if (vkCreateInstance(&info, NULL, &instance) != VK_SUCCESS) return -1;
+    VkPhysicalDevice gpu;
+    VkPhysicalDeviceProperties props;
+    char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128] = {0};
+    VkResult rc = select_gpu(instance, gpu_index, &gpu, &props, error);
+    vkDestroyInstance(instance, NULL);
+    return rc == VK_SUCCESS ? props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU : -1;
+}
+
 static void barrier(Compute *c, VkPipelineStageFlags dst, VkAccessFlags access) {
     VkMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = access};

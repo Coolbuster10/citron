@@ -182,7 +182,9 @@ module Citron
       else
         Compute.check(Compute.run_chain(@chain,1,0))
       end
-      if @gpu_times
+      # CITRON_PROFILE_DRAFT_ROUND=N times the Nth draft instead of the first.
+      @drafts = (@drafts || 0) + 1
+      if @gpu_times && @drafts >= ENV.fetch('CITRON_PROFILE_DRAFT_ROUND', '1').to_i
         count = Compute.last_times(@ctx,@gpu_times,@forecast_labels.size)
         raise 'draft timestamp count mismatch' unless count==@forecast_labels.size
         @forecast_labels.zip(@gpu_times.unpack('d*')).group_by(&:first).each do |name,rows|

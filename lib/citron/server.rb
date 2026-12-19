@@ -121,6 +121,7 @@ module Citron
       @sampling_options = sampling_options
       @cache_options = {looped: looped, langfix: langfix, gpu_index: gpu_index, sessions: cache_sessions, ram_mib: cache_ram,
                         storage: cache_storage}
+      @pacer = PrefillPacer.new
       @slot = Mutex.new
       @created = Time.now.to_i
       if config
@@ -261,7 +262,7 @@ module Citron
 
     def build_cache(model)
       @cache = PromptCache.new(model.gguf, model.vocab, model.capacity, draft: model.draft, images: model.images,
-                               ngram: model.ngram, governor: model.governor, **@cache_options)
+                               ngram: model.ngram, governor: model.governor, pacer: @pacer, **@cache_options)
       @resident = model
     end
 

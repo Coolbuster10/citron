@@ -84,6 +84,12 @@ module Citron
       end
     end
 
+    # Whether the GPU a context would open for gpu_index (nil: the preferred one) is
+    # integrated, known before any context: graphs decide what to record from it.
+    def self.integrated_gpu?(gpu_index = nil)
+      (@integrated_gpu ||= {}).fetch(gpu_index) { @integrated_gpu[gpu_index] = probe_integrated(gpu_index) == 1 }
+    end
+
     def self.check(status)
       raise DeviceLost, "Vulkan returned #{status} (device lost)" if status == DEVICE_LOST
       raise "Vulkan returned #{status}" unless status.zero?

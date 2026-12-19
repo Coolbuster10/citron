@@ -170,6 +170,9 @@ static VALUE r_workspace_masks(VALUE self, VALUE ctx, VALUE private_mask, VALUE 
     return Qnil;
 }
 
+static VALUE r_probe_integrated(VALUE self, VALUE index) {
+    return INT2NUM(citron_probe_integrated(NIL_P(index) ? -1 : NUM2INT(index)));
+}
 static VALUE r_integrated(VALUE self, VALUE ctx) {
     return citron_integrated(gpu(ctx)) ? Qtrue : Qfalse;
 }
@@ -378,6 +381,7 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "workspace_masks", r_workspace_masks, 3);
     rb_define_singleton_method(mod, "device_name", r_device_name, 1);
     rb_define_singleton_method(mod, "integrated?", r_integrated, 1);
+    rb_define_singleton_method(mod, "probe_integrated", r_probe_integrated, 1);
     rb_define_singleton_method(mod, "host_table_offset", r_host_table_offset, 1);
     rb_define_singleton_method(mod, "upload_region", r_upload_region, 3);
     rb_define_singleton_method(mod, "upload", r_upload, 1);

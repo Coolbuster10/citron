@@ -1,3 +1,4 @@
+require_relative 'tuning'
 require_relative 'compute'
 require_relative 'weights'
 require_relative 'graph_prefill'
@@ -6,7 +7,7 @@ module Citron
   # Single-sequence text decode. Each instance records a consecutive group of layers.
   class Graph
     KERNELS = %w[decode attention_tile prepare].freeze
-    attr_reader :input, :output, :position, :checkpoints, :ctx
+    attr_reader :input, :output, :position, :checkpoints, :ctx, :layer_count
     attr_writer :storage_bytes
     protected attr_reader :weights
 
@@ -36,6 +37,7 @@ module Citron
       @capacity = capacity
       @position = alloc(1)
       @input = alloc(input_width)
+      @layer_count = layers.size
       @output = layers.reduce(@input) { |x, layer| build_layer(x, layer) }
       @output_size = input_width
       if logits
@@ -99,16 +101,32 @@ module Citron
           Compute.check(Compute.add_kernel(ctx, shader, shader.bytesize))
         end
         shader = File.binread(shader_path('tile_matvec'))
+        @tuning = Tuning.for(Compute.device_name(ctx))
+        # Integrated GPUs share the GPU with the desktop: prompt schedules are recorded in
+        # segments that PrefillPacer packs into short jobs. Discrete GPUs keep one buffer.
+        if Compute.integrated?(ctx)
+          @segment_dispatches = @tuning[:segment_dispatches]
+          Compute.check(Compute.time_segments(ctx))
+        end
+        # 64 lanes per row reduce across a whole wave64: require that subgroup size.
+        loader = @tuning[:matvec_wave] == 64 ? :add_wave64_variant : variant_loader('tile_matvec')
+        @matvec_kernels = {}
         @variants.each do |formats,id|
           set_masks&.call(id)
-          Compute.check(Compute.public_send(variant_loader('tile_matvec'),ctx,shader,shader.bytesize,2,formats.pack('L2')))
+          Compute.check(Compute.public_send(loader,ctx,shader,shader.bytesize,3,(formats+[@tuning[:matvec_lanes]]).pack('L3')))
+          @matvec_kernels[id] = [formats.first, @tuning[:matvec_lanes]]
         end
         unless @prompt_kernels.empty?
           binaries = {}
           @prompt_kernels.each do |(k,formats),id|
             set_masks&.call(id)
             code = binaries[k] ||= File.binread(shader_path(k))
-            status = if formats
+            status = if formats && k == 'tile_prompt'
+                       # Eight tokens per weight tile, as in verification.
+                       @matvec_kernels[id] = [formats.first, @tuning[:verify_lanes]]
+                       loader = @tuning[:verify_lanes] == 64 ? :add_wave64_variant : variant_loader(k)
+                       Compute.public_send(loader,ctx,code,code.bytesize,3,(formats+[@tuning[:verify_lanes]]).pack('L3'))
+                     elsif formats
                        Compute.public_send(variant_loader(k),ctx,code,code.bytesize,2,formats.pack('L2'))
                      elsif %w[prompt_attention qwen4_delta_wave qwen4_scores_matrix qwen4_small_wmma qwen4_hc_wmma qwen4_dense_wmma qwen4_sparse_matrix qwen4_sparse_gated qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt].include?(k)
                        Compute.add_matrix_kernel(ctx, code, code.bytesize, 0)
@@ -209,32 +227,51 @@ module Citron
 
     def record_scalar_grids(ctx)
       @dispatches.each do |kernel,groups,params,independent|
-        if independent
-          Compute.record_grid_unjoined(ctx,kernel,params.pack('L16'),groups,1,1)
-        else
-          record_grid(ctx,kernel,params.pack('L16'),groups,1)
-        end
+        record_grid(ctx,kernel,params.pack('L16'),groups,1,independent)
       end
     end
 
-    def record_prompt_rows(ctx, previous, width, dispatches)
+    # split: false keeps the schedule in one command buffer (verification widths).
+    def record_prompt_rows(ctx, previous, width, dispatches, split: true)
       Compute.link(ctx, previous.first, @input*4, previous.last*4, width*input_width*4) if previous
       inputs = [[@position*4, width*4]] + extra_inputs.map { |addr,words| [addr*4, width*words*4] }
       inputs.unshift([@input*4, width*input_width*4]) unless previous
       Compute.inputs(ctx, inputs)
       record_input_transform(ctx,width)
-      dispatches.each { |kernel,params,groups,n,independent| record_grid(ctx,kernel,params,groups,n,independent) }
+      every = split && @segment_dispatches
+      joined = 0
+      dispatches.each_with_index do |(kernel,params,groups,n,independent),i|
+        record_grid(ctx,kernel,params,groups,n,independent)
+        next if independent
+        joined += 1
+        # A joined dispatch ends with a barrier: a safe place to start a new segment.
+        Compute.check(Compute.split(ctx)) if every && (joined % every).zero? && i+1 < dispatches.size
+      end
     end
 
     # An independent dispatch has no barrier of its own: the next dispatch
     # does not read its output, and that dispatch's barrier covers both.
     def record_grid(ctx, kernel, params, groups, batch, independent = false)
       x, depth = groups
+      x = matvec_groups(kernel, x)
       if independent
         Compute.record_grid_unjoined(ctx, kernel, params, x, batch, depth || 1)
       else
         Compute.record_grid(ctx, kernel, params, x, batch, depth || 1)
       end
+    end
+
+    # Projection grids (tile_matvec, tile_prompt) are built for four long rows per
+    # 128-thread workgroup; scale them to the tuned lanes per row. Short rows
+    # (8 or 16 lanes) keep theirs.
+    def matvec_groups(kernel, groups)
+      first, lanes = @matvec_kernels&.[](kernel)
+      return groups unless lanes && lanes != 32 && (first & (512|1024)).zero?
+      rows = groups * 4
+      per_group = 128 / lanes
+      # The kernel has no row bound (callers use its rows operand differently).
+      raise ArgumentError, "tuned matvec shape #{@tuning} does not divide #{rows} rows" unless (rows % per_group).zero?
+      rows / per_group
     end
 
     def select_output(greedy)

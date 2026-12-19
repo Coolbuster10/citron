@@ -65,7 +65,7 @@ module Citron
     attr_reader :cached_tokens, :device_losses, :invalid_outputs, :gpu_error, :draft_stats
 
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 1024,
-                   storage: :ram, images: nil, ngram: nil, governor: nil)
+                   storage: :ram, images: nil, ngram: nil, governor: nil, pacer: nil)
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
       @file_backed = storage == :file
@@ -73,6 +73,8 @@ module Citron
       # DFlash2 governor, kept per model across caches (a model swap builds a new cache).
       @images, @ngram = images, ngram
       @governor = governor || (DFlash2::Governor.new if draft)
+      # pacer: prompt batch widths on integrated GPUs, kept per server across caches.
+      @pacer = pacer || PrefillPacer.new
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
       @session_limit, @budget = sessions, ram_mib*1024**2
@@ -148,6 +150,7 @@ module Citron
           warn "citron: GPU output invalid (#{@invalid_outputs} since start): #{e.message}; rebuilding Vulkan state"
         else
           @device_losses += 1
+          @pacer.shrink
           warn "citron: GPU device lost (#{@device_losses} since start): #{e.message}; rebuilding Vulkan state"
         end
         rebuild(options.fetch(:sampling).for_generation(@vocab, ids), ids.size-1)
@@ -196,7 +199,7 @@ module Citron
           # Everything before this suffix falls out of the drafter's sliding window.
           @drafter.rewind(nil)
         end
-        @target.prefill(ids.slice(pos,stop-pos)) do |first,n|
+        @target.prefill(ids.slice(pos,stop-pos), pacer: @pacer) do |first,n|
           begin
             timings&.advance_prompt(n)
           rescue Cancelled

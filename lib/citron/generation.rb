@@ -1,5 +1,6 @@
 require_relative 'qwen4_prompt_graph'
 require_relative 'dflash2'
+require_relative 'prefill_pacer'
 
 module Citron
   module Generation
@@ -85,7 +86,8 @@ module Citron
     def ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:)
       layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
       embedding = Qwen4Embedding.new(model)
-      graphs = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,prompt_tokens:ids.size-1,prompt_cache_layer:layers-1)
+      graphs = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,prompt_tokens:ids.size-1,prompt_cache_layer:layers-1,
+                                           ladder:Compute.integrated_gpu?(gpu_index))
       greedy = sampling.greedy_throughout?
       top_k = sampling.top_k
       rng = Random.new(seed)
@@ -105,22 +107,45 @@ module Citron
         widths = [[batch,1]] + graphs.first.tail_modes
         prompt_start = clock
         prefill_seconds = prompt_eval_seconds = nil
-        widths.each do |width, mode|
-          while width > 1 && pos+width < ids.size
-            embedding.write_inputs(active,ids.slice(pos,width))
-            positions = (pos...pos+width).to_a.pack('L<*')
-            active[0...-1].each do |g,_,arena|
-              arena[g.position*4,positions.bytesize] = positions
+        # Integrated GPUs pace prompt batches (PrefillPacer) and submit each as short
+        # jobs; discrete GPUs take the widest schedule that fits, as one job.
+        pacer = PrefillPacer.new if Compute.integrated?(chain.first)
+        longest = ->(mode) { chain[0...-1].map { |ctx| Compute.longest_segment(ctx, mode) }.max / 1000 }
+        batches = Hash.new(0)
+        last_batch = nil
+        loop do
+          left = ids.size-pos-1   # the last prompt token goes through the decode step below
+          width, mode, jobs = pacer ? pacer.choose(widths, left, longest) : widths.select { |w,_| w > 1 && w <= left }.max_by(&:first)
+          break unless width && width > 1 && width <= left
+          embedding.write_inputs(active,ids.slice(pos,width))
+          upcoming = ids.slice(pos+width,width)
+          embedding.prefetch(upcoming) if upcoming && upcoming.size > 1
+          positions = (pos...pos+width).to_a.pack('L<*')
+          active[0...-1].each do |g,_,arena|
+            arena[g.position*4,positions.bytesize] = positions
+          end
+          Qwen4Embedding.write_rope(active[0...-1],rope.append(ids.slice(pos,width)))
+          Compute.check(Compute.run_chain(chain,active.size-1,mode,jobs))
+          pacer&.record(width, longest.(mode))
+          batches[width] += 1
+          if mode == 1 && ENV['CITRON_PROFILE_PROMPT']
+            collect_gpu_times(active[0...-1], :prompt_times, full_times) if full_times
+            last_batch = collect_gpu_times(active[0...-1], :prompt_times)
+          elsif mode.to_s == ENV['CITRON_PROFILE_PROMPT_MODE']
+            last_batch = active[0...-1].each_with_object(Hash.new(0.0)) do |(g,ctx,_),sums|
+              g.schedule_times(ctx, mode).each { |name,ms| sums[name] += ms }
             end
-            Qwen4Embedding.write_rope(active[0...-1],rope.append(ids.slice(pos,width)))
-            Compute.check(Compute.run_chain(chain,active.size-1,mode))
-            collect_gpu_times(active[0...-1], :prompt_times, full_times) if full_times && mode == 1
-            pos += width
           end
-          if mode == 1 && ENV['CITRON_PROFILE_PROMPT'] && pos > 0
-            report_gpu_times(collect_gpu_times(active[0...-1], :prompt_times), 'last batch')
-            report_gpu_times(full_times, "first #{pos} prompt tokens") if full_times
-          end
+          pos += width
+        end
+        warn "prompt batches #{batches.map { |w,n| "#{n}x#{w}" }.join(' ')}" unless batches.empty?
+        if ENV['CITRON_DEBUG_JOB_TIMES']
+          count, longest_job, total = Compute.job_stats
+          warn format('prompt jobs %d, longest %.1f ms, mean %.1f ms', count, longest_job, count.positive? ? total/count : 0)
+        end
+        if last_batch
+          report_gpu_times(last_batch, 'last batch')
+          report_gpu_times(full_times, "first #{pos} prompt tokens") if full_times
         end
         id = ids[pos]
         history = ids.last(Sampling::HISTORY+1)[0...-1] if sampling.penalties?

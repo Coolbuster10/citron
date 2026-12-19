@@ -3,6 +3,9 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_clustered : require
 layout(local_size_x=128) in;
+// Lanes per row longer than 512 columns, tuned per GPU (lib/citron/tuning.rb). A
+// specialization-constant workgroup size gave wrong results on RADV, so it stays 128.
+layout(constant_id=4) const uint long_lanes=32;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint first_format=1;
 layout(constant_id=1) const uint second_format=0;
@@ -20,7 +23,7 @@ void main() {
     // Adjacent workgroups reuse one weight tile across prompt tokens.
     uint group=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
     uint token=(group%gl_NumWorkGroups.y)*TOKEN_TILE;
-    uint width=(first_format&1024u)!=0 ? 8 : (first_format&512u)!=0 ? 16 : 32;
+    uint width=(first_format&1024u)!=0 ? 8 : (first_format&512u)!=0 ? 16 : long_lanes;
     uint lane=gl_LocalInvocationID.x%width;
     uint row=(128/width)*(group/gl_NumWorkGroups.y)+gl_LocalInvocationID.x/width;
 
@@ -109,7 +112,8 @@ void main() {
         vec2 value;
         if(width==8) value=subgroupClusteredAdd(sum[t],8);
         else if(width==16) value=subgroupClusteredAdd(sum[t],16);
-        else value=subgroupClusteredAdd(sum[t],32);
+        else if(width==32) value=subgroupClusteredAdd(sum[t],32);
+        else value=subgroupClusteredAdd(sum[t],64);
         if(lane==0) {
             if(p.inv!=0) value*=uintBitsToFloat(w[p.inv+token+t]);
             float v=second_format==0 ? value.x : (value.x/(1.0+exp(-value.x)))*value.y;

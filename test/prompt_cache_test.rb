@@ -19,7 +19,7 @@ class PromptCacheTest < Minitest::Test
       @tokens.slice!(n..)
       raise 'wrong attention rows' unless @rows.first(n) == @tokens
     end
-    def prefill(ids)
+    def prefill(ids, pacer: nil)
       n = position
       @rows[n,ids.size] = ids
       @tokens.concat(ids)

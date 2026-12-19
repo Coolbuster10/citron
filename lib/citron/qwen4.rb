@@ -289,6 +289,59 @@ module Citron
 
     # Hard expert routing amplifies small recurrent errors. Keep the scalar
     # multiplication and summation order while reusing state across the batch.
+    # A long DeltaNet scan streams every token's keys and queries through each
+    # workgroup; past a GPU-specific length that stops fitting the caches (on the
+    # 880M 2048 tokens cost 2.2x per token of 1024). Split it into consecutive
+    # dispatches of at most delta_tokens: the state carries over through memory,
+    # so the results are unchanged.
+    #
+    # The largest dispatches of independent tokens (the PLE layer's half-plane
+    # projection, gated sparse attention) are split the same way into split_tokens
+    # pieces, so no single dispatch holds the GPU long (integrated GPUs share it
+    # with the desktop). Each token's rows are addressed from base pointers, so a
+    # piece only moves them: results are unchanged.
+    def record_prompt_rows(ctx, previous, width, dispatches, split: true)
+      pieces = token_pieces
+      if pieces.any? { |kernel,(limit,_)| limit.positive? && kernel && width > limit }
+        dispatches = dispatches.flat_map do |op|
+          limit, piece = pieces[op[0]]
+          next [op] unless limit&.positive? && width > limit
+          (0...width).step(limit).map { |first| piece.(op, first, [limit, width-first].min) }
+        end
+        (@split_dispatches ||= {})[width] = dispatches   # for profiling labels
+      end
+      super(ctx, previous, width, dispatches, split: split)
+    end
+
+    # kernel id => [tokens per piece, ->(dispatch, first token, tokens) { piece }]
+    def token_pieces
+      delta = @prompt_kernels[['qwen4_delta_wave', nil, nil]]
+      planes = @prompt_kernels[['qwen4_half_planes_prompt', nil, nil]]
+      gated = @prompt_kernels[['qwen4_sparse_gated', nil, nil]]
+      {
+        delta => [@tuning[:delta_tokens], lambda do |op, first, n|
+          x, coefficients, state, result, kh, vh, _, position = op[1].unpack('L8')
+          [op[0], [x+first*128*(2*kh+vh), coefficients+first*4*vh, state, result+first*128*vh,
+                   kh, vh, n, position+first].pack('L*').ljust(64,"\0"), *op[2..]]
+        end],
+        # Grid y counts groups of eight tokens.
+        planes => [@tuning[:split_tokens], lambda do |op, first, n|
+          a = op[1].unpack('L16')
+          cols, rows = a[3], a[9]
+          a[0] += first*cols
+          a[2] += first*rows
+          a[6] += first*rows unless a[6].zero?
+          a[7] += first unless a[7].zero?
+          [op[0], a.pack('L16'), op[2], n/8, *op[4..]]
+        end],
+        gated => [@tuning[:split_tokens], lambda do |op, first, n|
+          q, k, v, result, last, selected, gate, heads, kvheads, stride = op[1].unpack('L10')
+          [op[0], [q+first*heads*256, k, v, result+first*heads*256, last+first, selected+first*stride,
+                   gate+first*heads*512, heads, kvheads, stride].pack('L*').ljust(64,"\0"), op[2], n, *op[4..]]
+        end]
+      }.reject { |kernel,_| kernel.nil? }
+    end
+
     def schedule_delta(args, groups)
       vh = groups / 128
       coefficients = @delta_coefficients
@@ -1185,6 +1238,16 @@ module Citron
         next if !head && g==active.last.first
         arena[g.rope_input*4,words.bytesize] = words
       end
+    end
+
+    # Start reading the n-gram rows of the tokens after the ones written next, so
+    # the reads overlap the GPU work in between. The history is left unchanged.
+    def prefetch(ids)
+      saved = @history.dup
+      _,rows = ple_rows(Images.plain(ids))
+      @shard.prefetch_packed(rows)
+    ensure
+      @history.replace(saved)
     end
 
     def ple_rows(ids)

@@ -88,6 +88,12 @@ module Citron
         data
       end
 
+      # Start reading these rows (packed uint32 ids) without waiting for them.
+      def prefetch_packed(ids)
+        status = Weights.prefetch_rows(@data,@type,@cols,@rows,ids,ids.bytesize/4)
+        raise RangeError, 'invalid embedding row' unless status.zero?
+      end
+
       def close
         Weights.unmap_weights(@mapping) if @mapping
         @mapping = nil

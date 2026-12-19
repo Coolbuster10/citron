@@ -1,0 +1,14 @@
+#!/usr/bin/env ruby
+# diagnostics/frame-stats OUT.tsv [FROM TO]   (monotonic seconds, as frame-probe writes)
+# Frame intervals in the window: median (the refresh interval), p99, max, and how many
+# frames came late (> 1.5x the median) or very late (> 50 ms, > 100 ms).
+path, from, to = ARGV[0], ARGV[1]&.to_f, ARGV[2]&.to_f
+rows = File.readlines(path).map { |l| l.split("\t").map(&:to_f) }
+rows.select! { |t,_| (!from || t >= from) && (!to || t <= to) }
+abort 'no frames in that window' if rows.empty?
+iv = rows.map(&:last).sort
+median = iv[iv.size/2]
+pick = ->(q) { iv[[(iv.size*q).ceil-1, 0].max] }
+late = iv.count { |x| x > 1.5*median }
+puts format('frames %d, median %.1f ms, p99 %.1f ms, max %.1f ms, late %d (%.1f%%), >50 ms %d, >100 ms %d',
+            iv.size, median, pick.(0.99), iv.last, late, 100.0*late/iv.size, iv.count { |x| x > 50 }, iv.count { |x| x > 100 })
