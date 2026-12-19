@@ -1,0 +1,344 @@
+# Benchmarks on the Radeon 880M (Vivobook S14)
+
+Ryzen AI 9 365, Radeon 880M (gfx1150, 12 CUs), 30.5 GiB LPDDR5X-7500, kernel 7.3, Mesa RADV.
+**Power profile: "balanced"** for every run in this file (`/sys/firmware/acpi/platform_profile`).
+Since 2026-12-14 `bin/citron-bench` and `diagnostics/sweep-tuning` write the profile as the first line of
+each run and refuse to run in any other profile (`lib/citron/power_profile.rb`); `diagnostics/check-880m`
+(outputs only) states it without requiring it. Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, drafter `DFlash2-Q8_0`.
+Outputs are in `build/iterate/<label>.txt` (not committed). Run-to-run noise is a few percent.
+
+Common setup (fish):
+
+```fish
+set -x CITRON_ANY_GPU 1
+set dest /path/to/models
+set model $dest/Qwen4-GSQ/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+set draft $dest/DFlash/Qwen4-35B-A3B-DFlash2-Q8_0.gguf
+```
+
+| Label | Command |
+|---|---|
+| ord | `bin/citron-bench ordinary --model $model --prompt examples/summary-prompt.txt --context-size 32768 --temperature 0 --limit 256 --profile decode` |
+| dflash | `bin/citron-bench dflash --model $model --draft $draft --prompt examples/summary-prompt.txt --context-size 32768 --temperature 0 --limit 512` |
+| code | `bin/citron-bench ordinary --model $model --prompt code.prompt --context-size 32768 --temperature 0 --limit 256` (a 53-token chat prompt asking for a Ruby HTTP request parser with minitest tests) |
+| rfc | `bin/citron-bench ordinary --model $model --prompt rfc.prompt --context-size 65536 --temperature 0 --limit 32` (`ruby examples/rfc-summary-prompt rfc9113.txt`, 49,299 tokens) |
+
+## 2026-12-13 — goal 0: per-group GPU jobs, prefill pacer, device-loss recovery
+
+Before: `8ef7c95` (APU port), `CITRON_MAX_PREFILL_BATCH=256`. After: `31e6533`.
+
+| Test | Before (8ef7c95) | After (31e6533) | Output |
+|---|---|---|---|
+| ord decode (cap 256) | 31.16 tok/s | 30.99 tok/s | identical |
+| dflash, confidence 0.35 (cap 256) | 54.13 tok/s, 4.13 tokens/round | 52.79 tok/s, 4.13 tokens/round | identical |
+| code decode (cap 256) | 30.73 tok/s | 30.54 tok/s | identical |
+| rfc prefill, cap 256 | 257.0 tok/s (192/192 batches of 256) | — | — |
+| rfc prefill, cap 512 (no pacer yet, `df07bfb`) | — | 326.7 tok/s | identical |
+| rfc prefill, cap 512 (pacer) | — | 308.8 tok/s (2×256, 95×512) | identical |
+| rfc prefill, **no cap** (CLI, `2b17458`) | resets the GPU (batch 4096, one ~11 s job) | **393.3 tok/s** (2×256, 23×2048, tails) | identical |
+| rfc via server, **no cap**, 65K context, drafter loaded | resets the GPU | **424.1 tok/s** prefill | same text as the reset test |
+| GPU memory (GTT used), server above | — | 16.12 GiB total | |
+
+Decode and DFlash2 differences are within noise: their submission path is unchanged (one
+`vkQueueSubmit` per step), and the short prompts only use 32-token batches.
+
+Per-submission wall times for the RFC prompt (whole batch, all groups):
+
+| Width | Groups (largest, layers) | Whole batch | Slowest job, estimated |
+|---|---|---|---|
+| 256 | 5 (8) | 0.62–0.78 s | 0.16 s |
+| 512 | 5 (8) | 0.97–1.25 s | 0.25 s |
+| 2048 | 12 (4) | 4.3–5.1 s | ~0.5 s |
+
+Recovery tests:
+- Simulated (`CITRON_DEBUG_LOSE_DEVICE=2`, server, 2.5K-token prompt): loss logged, rebuild 14.6 s,
+  retry answered, `/health` 200 with `device_losses: 1`, GTT unchanged (15.28 GiB) after the next request.
+- Real (`CITRON_DEBUG_LOSE_DEVICE=real`, server, no cap, RFC prompt): kernel `ring gfx_0.0.0 timeout`
+  and ring reset at 20:11:40; Citron got `Vulkan returned -4`, rebuilt in 14.1 s, retried and answered
+  (3 min 44 s in all); `/health` 200, `device_losses: 1`; the process stayed up.
+
+## 2026-12-13 — goal 0b: DFlash2 governor (sampled decoding)
+
+Before: `6d4509e`. After: `a6da2d4`. Power profile: balanced.
+
+Server as launched by `llm` (context 32768, `--cache-ram 2048 --cache-sessions 2`,
+`CITRON_DFLASH2_CONFIDENCE=0.25`, no prefill cap), on port 8090, driven by a client that sends chat
+requests with `enable_thinking: false` and reads `timings.predicted_per_second`:
+- prose: three ~500-word writing prompts, temperature 1.0, `max_tokens` 700, seeds 1000×round+i,
+  two rounds (6 requests);
+- math: one step-by-step train problem, temperature 0, `max_tokens` 1500.
+
+| Server | Prose, temperature 1.0 | Math, temperature 0 |
+|---|---|---|
+| no drafter | 30.04 tok/s | 32.12 tok/s |
+| drafter, before (always drafts) | 21.67 tok/s | 66.93 tok/s |
+| drafter, governor, probe every 12 segments | 28.51 tok/s | 66.69 tok/s |
+| drafter, governor, probes back off 12→24→48 (committed) | **29.28 tok/s** (second round alone 29.6 vs 30.0 without drafter) | **68.15 tok/s** |
+
+The prose total includes the one drafting segment a fresh server always starts with and its probes.
+In plain mode the governor measured 29.9–30.2 tok/s, so the per-token drafter injection costs little;
+the remaining ~1% is probing. Per-request spread is ±2%.
+
+Greedy path unchanged: `bin/citron-bench dflash` (summary prompt, temperature 0) output matches the
+baseline, 53.74 tok/s (baseline 54.13), 45 rounds, 4.133 tokens/round.
+
+## 2026-12-13 — goal 1: images (vision)
+
+Before: `c6cb911`. After: `7d03743`. Power profile: balanced. Projector:
+`Qwen4-GSQ/mmproj-Qwen4-35B-A3B-BF16.gguf` (ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF, 902,822,048 bytes,
+SHA-256 `93d26db1…d69a`). Encoder on the CPU (10 threads).
+
+Text-only, CLI benchmarks as in the first section (labels `rope-*`), outputs **identical** to the baseline:
+
+| Test | Before | After |
+|---|---|---|
+| ord decode | 31.16 tok/s | 32.06 tok/s |
+| dflash | 54.13 tok/s | 53.31 tok/s |
+| code decode | 30.73 tok/s | 31.01 tok/s |
+| rfc prefill, no cap | see note | 296–303 tok/s |
+
+Prefill wall time is dominated by host-side noise here: on a 10K-token RFC slice the same build measured
+276–421 tok/s across runs, while GPU time per 768-token batch stayed 1.6–1.7 s on both `c6cb911` and
+`7d03743` (A/B, alternating builds). The n-gram table is read from the ntfs-3g partition and its page cache
+state varies between runs. Compare prefill only with GPU timestamps (`CITRON_PROFILE_PROMPT=1`).
+
+Server as `llm` runs it (32K context, drafter) plus `--mmproj`, `test-1.jpeg` (640×488, a newspaper page):
+
+| | |
+|---|---|
+| image | 300 rows (20×15 grid), 20 text positions; prompt 342 tokens, same as llama.cpp |
+| encoder load / encode | 0.46 s / 1.26–1.32 s (CPU) |
+| GPU memory (GTT), 32K context | 15.95 GiB text-only, 15.95 GiB after images: **+0** |
+| server process memory (RSS) | 0.32 GiB text-only → 1.37 GiB after the first image (encoder +865 MiB) → 1.51 GiB |
+
+Agreement with llama.cpp (`~/llama.cpp/current` `cbd157412`, llama-server with the same projector, CPU
+encoder, the same rendered prompt), teacher-forced over llama.cpp's greedy answer, per position:
+
+| Prompt | Top-1 agreement | Mean total variation (llama top-10) |
+|---|---|---|
+| text-only t1 (sky) | 60/64 | 0.081 |
+| text-only t2 (newspaper description) | 61/64 | 0.088 |
+| image Q0 (headline and date), IMROPE | **62/64** | **0.042** |
+| image Q0, control: text positions | 61/64 | 0.046 |
+| image Q1 (photograph), IMROPE | **43/46** | **0.076** |
+| image Q1, control: text positions | 42/46 | 0.095 |
+
+Image prompts agree with llama.cpp as well as text prompts do. llama.cpp's own first token for Q0 depends
+on where its encoder runs ("The" 0.81 on the GPU, "Based" 0.57 on the CPU); Citron gives "Based" 0.79.
+
+Answers (Q0: "What is the main headline of this newspaper, and what date is printed on it?"):
+- base: "MEN WALK ON MOON" … Monday, July 20 (llama.cpp gives July 20 as well; the paper says 21)
+- Swift: "MEN WALK ON MOON" … Monday, July 21, 1969
+- SC117: "MEN WALK ON MOON" … Monday, July 21
+
+## 2026-12-13 — goal 2: several models, one resident
+
+Commit `04ed08f`. Power profile: balanced. `bin/citron --listen 127.0.0.1:8090 --config examples/models.json
+--cache-ram 2048 --cache-sessions 2`, `CITRON_ANY_GPU=1 CITRON_DFLASH2_CONFIDENCE=0.25`.
+
+| Step | Time | GTT after |
+|---|---|---|
+| start (nothing loaded) | — | 0.87 GiB |
+| first request, load `qwen4` | 10.1 s (10.4, 12.4 in later runs) | 15.93 GiB |
+| swap `qwen4` → `qwen4-swift` | 17.8 s (16.1 s later) | 15.67 GiB |
+| swap `qwen4-swift` → `qwen4-sc117` (image request; encoder +0.66 s load, 1.28 s encode) | 16.7 s | 15.95 GiB |
+| swap `qwen4-sc117` → `qwen4` (by alias `qwen4-base`) | 14.8 s (10.5 s later) | 15.95 GiB |
+| idle unload after 1 minute (test config) | at 81 s idle | 0.88 GiB |
+
+Swap time is mostly reading ~13.5 GiB of weights (page cache permitting) and rebuilding the graph.
+
+Same request (step-by-step math, temperature 0, 990 tokens) in single `--model` mode and as `qwen4` in config
+mode: identical answers, 64.7 and 65.5 tok/s.
+
+DFlash2 governor per model: after `qwen4` turned drafting off (drafting 18.2 vs plain 29.1 tok/s for sampled
+prose), a swap to `qwen4-swift` and back resumed `qwen4` in plain mode without re-measuring (28.7 tok/s).
+
+## 2026-12-13 — goal 3, steps 0–1: n-gram reads and prefetch
+
+Power profile: balanced. Prompt: `ruby examples/rfc-summary-prompt` on the first 190,000 bytes of RFC 9110
+(45,117 tokens), `bin/citron --raw-prompt --context-size 65536 --temperature 0`, no prefill cap. Host time
+measured with a probe around `Qwen4Embedding#write_inputs` and its row gathers.
+
+Drive cost: on ntfs-3g every run reads the n-gram rows cold (FUSE drops a file's page cache when a process
+opens it, so a second run is no faster; `posix_fadvise(DONTNEED)` changes nothing). Before prefetch, prefill
+spent 42–65 s of 155–167 s waiting for n-gram rows (~30 µs per row, ~720K rows); the GPU's own time was
+102–105 s (≈ 430–440 tok/s if inputs were free). Hashing and the token-embedding gather cost <1 s.
+
+Prefetch (`ba31747`), alternating runs, identical output:
+
+| Run | Prefill | Waiting for n-gram rows |
+|---|---|---|
+| off | 280.7 tok/s | 57.2 s |
+| on | 366.4 tok/s | 0.1 s |
+| off | 307.7 tok/s | 42.4 s |
+| on | 378.7 tok/s | 15.1 s |
+
+Drafter per round (summary prompt, temperature 0, one profiled round, `--profile draft`): layers 0–2 0.85 ms each
+(~61 GB/s), layers 3–4 1.51 and 1.74 ms, vocabulary projection 4.44 ms (398 MiB shared head, ~94 GB/s: at the
+ceiling), candidate selection 0.16 ms; 10.4 ms in all. Verification is 67 ms per round.
+
+Decode per token (`--profile decode`, summary prompt): dense weights 1825 MiB in 25.9 ms (~74 GB/s), routed
+experts 361 MiB in 6.4 ms (~59 GB/s); 30.9 tok/s.
+
+## 2026-12-13 — goal 3, step 2: decode and verification kernels
+
+Power profile: balanced. `diagnostics/sweep-tuning` (commits `e89e71a`, and the verify_lanes commit), summary
+prompt, temperature 0, compared with the baseline outputs (`build/iterate/base-ord.txt`, `base-dflash.txt`).
+
+Decode (`--profile decode`, projection = dense weights, 1825 MiB per token):
+
+| CITRON_TUNE | projection per token | output |
+|---|---|---|
+| default (wave32, 32 lanes per row) | 24.3–24.6 ms (~79 GB/s) | same |
+| matvec_wave=64,matvec_lanes=32 | 24.3 ms | same |
+| matvec_wave=64,matvec_lanes=64 | 23.4 ms (−4%) | different |
+| 8 or 16 lanes | refused (rows not divisible) | — |
+
+Without profiling, alternating: default 29.9 / 30.8 tok/s, wave64 + 64 lanes 31.0 / 31.2 tok/s (+2.3%).
+An earlier sweep that also varied the workgroup size (spec-constant `local_size_x_id`) produced wrong
+output on RADV for every setting and is void; the workgroup size stays 128.
+
+DFlash2 verification (8 rows: `tile_prompt` 31.5 ms of 59.5 ms, ~61 GB/s; routed experts 22 ms; mixing 7.3 ms):
+
+| CITRON_TUNE | DFlash2 | verify per round | output |
+|---|---|---|---|
+| default | 54.1 / 55.2 tok/s | 65.9 / 64.4 ms | same |
+| verify_lanes=64 | 55.3 tok/s | 61.4 ms | different |
+| matvec_wave=64,matvec_lanes=64,verify_lanes=64 | 57.2 tok/s (+3.6%) | — (different text) | different from token 2 |
+
+DFlash2 round, host side (probe around the native GPU calls, summary prompt, 44 rounds, temperature 0): 77.6 ms
+per round, 65.2 ms in GPU calls, 12.4 ms outside: n-gram rows for the verified tokens 11.25 ms (128 rows through
+ntfs-3g), token embeddings 0.47 ms, sampling 0.28 ms, other Ruby ~0.4 ms (~1%, so nothing moved to C).
+
+## 2026-12-13 — goal 3, steps 3–4: prefill and drafter; final check
+
+Power profile: balanced. Prefill GPU time per op, last 2048-token batch of the 49K RFC 9113 prompt (pacer rung of
+the 4096 graph, `CITRON_PROFILE_PROMPT_MODE=28`, commit `e4aafb6`):
+
+| delta_tokens | delta_wave | whole batch | GPU-bound |
+|---|---|---|---|
+| 0 (one scan) | 1037 ms | 5015 ms | 408 tok/s |
+| 1024 | 512 ms | 4580 ms | 447 tok/s |
+| 512 | 264 ms | 4422 ms | 463 tok/s |
+| **256 (880M default)** | **251 ms** | **4242 ms** | **483 tok/s** |
+
+Same-session wall clock, 49K RFC prompt, 32 output tokens, outputs identical to `base-rfc`: delta_tokens 0
+340.4, 1024 384.8, 512 343.3, 256 381.9 tok/s; final run 339.7 tok/s. Wall time still varies ±10–15% between
+runs here (n-gram reads through ntfs-3g); compare GPU times.
+
+Drafter, `CITRON_PROFILE_DRAFT=1`: round 1 layers 0.83–0.85 ms each, round 20 0.86–1.19 ms; vocabulary projection
+4.4 ms; 8.8–9.3 ms per round. The earlier 1.5–1.7 ms for layers 3–4 did not reproduce.
+
+Final check (labels `goal3-*`, commit `37cda74`), outputs identical to the baselines:
+
+| Test | Baseline | Goal 3 |
+|---|---|---|
+| ord decode | 31.16 tok/s | 31.01 tok/s |
+| dflash | 54.13 tok/s | 53.01 tok/s |
+| code decode | 30.73 tok/s | 30.56 tok/s |
+| rfc prefill, no cap | 257.0 tok/s (cap 256) | 339.7 tok/s (GPU-bound 483) |
+
+## 2026-12-14 — final check before publishing
+
+Power profile: balanced (recorded by `bin/citron-bench`). 880M default: decode 64 lanes (wave64 required),
+delta_tokens 256; verification 32 lanes (`verify_lanes=64` made DFlash2 output vary, see NOTES-880M.md).
+
+| Test | Result | Output |
+|---|---|---|
+| ord decode | 31.13 tok/s | same as test/reference-880m/base/ord.txt |
+| dflash | 58.73 tok/s, 40 rounds, 141/203 accepted | same as base/dflash.txt (re-saved) |
+| code decode | 30.71 tok/s | same as base/code.txt |
+| rfc prefill, no cap | 326.9 tok/s | same as base/rfc.txt |
+
+`diagnostics/check-880m`: base (default and exact), Swift and SC117 all match; DFlash2 references
+re-saved for all three models and reproduced twice each.
+
+## 2026-12-14 — models drive on ntfs3 (was ntfs-3g)
+
+Commit `66c0d46` plus no code change; clean rebuild; balanced profile; after a reboot. The models partition
+is now mounted with the ntfs3 kernel driver. Same commands as the sections above.
+
+| Test | ntfs-3g | ntfs3 |
+|---|---:|---:|
+| RFC 9113 prefill (49,298 tokens, no cap), cold (table evicted) | 327 tok/s (n-gram reads always cold) | 497 / 471 tok/s |
+| RFC prefill, warm (table pages cached by the previous run) | — (ntfs-3g dropped the cache) | 487 / 496 tok/s |
+| Time waiting for n-gram rows during that prefill | up to 15 s with prefetch (42–65 s without) | 1.8 s cold, 0.1 s warm |
+| DFlash2, summary prompt, temperature 0 | 58.7 tok/s | 66.8 / 66.9 tok/s (output = reference) |
+| DFlash2 round: host time outside GPU calls | 12.4 ms of 77.6 (16%), 11.3 ms n-gram rows | 2.3 ms of 66.6 (3.5%), 1.4 ms n-gram rows |
+| DFlash2 round, temperature 1.0 | 14.8 ms of 85.9 outside GPU | 2.6 ms of 72.6 outside GPU (60.7 tok/s) |
+| Decode, summary prompt, 880M default (64 lanes) | 31.1 tok/s | 32.5 / 33.3 tok/s |
+| Decode, summary prompt, `CITRON_TUNE=exact` | ~30.4 tok/s (−2.3%) | 33.8 / 33.8 tok/s |
+| Decode, code prompt, default / exact | 30.7 / — tok/s | 33.7, 33.3 / 27.5, 32.6 tok/s |
+
+All RFC outputs match `test/reference-880m/base/rfc.txt`; `exact` decode outputs match the upstream
+references. Prefill is now at the GPU-bound rate measured earlier (483 tok/s for 2048-token batches;
+4096-token pacer batches are a little faster). Ruby-side work in a DFlash2 round stays ~1%.
+
+**Reproducibility problem:** after the reboot, the 880M default (64-lane decode) produces different
+temperature-0 text for the summary and code prompts than the references saved yesterday with the same
+commit, build, Mesa and kernel (summary: token 19 now " on" instead of " (~"). It is stable within a boot
+(three runs identical) and `exact` reproduces upstream across boots. See NOTES-880M.md.
+
+## 2026-12-14 — 880M default back to upstream kernel shapes; prose on ntfs3
+
+`lib/citron/tuning.rb`: the 880M entry is now only `delta_tokens: 256` (bit-identical); 64 lanes per row is an
+unsupported opt-in. `diagnostics/check-880m`, balanced profile:
+
+- base: references re-saved from the default path, reproduced; they are byte-identical to the upstream
+  (`exact`) references for all four tests; `--exact` passes.
+- Swift and SC117: not run. Their `-00002-of-00002` n-gram files are ntfs-3g "Interix" symlinks (`IntxLNK`),
+  which the ntfs3 driver shows as 228-byte regular files, so the models cannot load. Their references are
+  still yesterday's (64-lane default) and must be re-saved once the links are replaced.
+
+Server prose, temperature 1.0 (same client, prompts and seeds as goal 0b), ntfs3:
+
+| Server | Prose | ntfs-3g |
+|---|---:|---:|
+| drafter loaded (governor) | 31.38 tok/s | 29.28 tok/s |
+| no drafter | 32.39 tok/s | 30.04 tok/s |
+
+## 2026-12-14 — Swift and SC117 references on the default path
+
+After the user replaced the two `-00002-of-00002` ntfs-3g symlinks with real symlinks to the base n-gram table,
+`diagnostics/check-880m --model swift|sc117 --save`, then without `--save` (balanced profile): all four tests
+saved and reproduced for both models.
+
+One reproduction run (Swift, RFC prompt) failed once: greedy decoding returned token id 0xFFFFFFFF, i.e. the
+argmax found no valid logit (likely NaN). Two immediate reruns matched the saved reference. The laptop had
+suspended and resumed about 30 minutes earlier in the same session; no GPU reset was logged. Open issue.
+
+## 2026-12-14 — desktop stutter: compute queue and job budget
+
+Balanced profile, models on ntfs3. Each configuration: the 49K-token RFC prefill (32 output tokens) and an
+800-token DFlash2 decode (temperature 0, a 600-word story prompt), each with `diagnostics/frame-probe`
+running alongside (60 Hz desktop); plain decode of the summary prompt; and, in a separate run with
+`CITRON_DEBUG_JOB_TIMES=1` (jobs serialized), the longest GPU job of the prefill. "Today" is commit
+`7b2dca5` built separately (graphics queue, one job per layer group). All RFC outputs match the reference.
+Frame columns: late = interval > 1.5x the 16.7 ms median.
+
+| Configuration | Prefill tok/s | vs today | Decode | DFlash2 story | Longest job | Prefill frames | Decode frames |
+|---|---:|---:|---:|---:|---:|---|---|
+| today | 507.6 | — | 33.8 | 36.0 | ~0.8 s (GPU timestamps) | 7–8 s freeze every ~8 s | frozen (9 frames in 22 s) |
+| graphics, 150 ms | 498.5 | −1.8% | 34.1 | 35.3 | 197 ms | frozen (145 frames in 100 s) | 33 ms median, 11% late |
+| graphics, 80 ms | 455.4 | −10.3% | 31.7 | 35.9 | 112 ms | one 97 s freeze | frozen |
+| graphics, 50 ms | 461.8 | −9.0% | 31.6 | 36.6 | 70 ms | frozen (no frames) | frozen |
+| graphics, 33 ms | 429.4 | −15.4% | 33.3 | 36.0 | 50 ms | 64 ms median, 22 s freeze | frozen |
+| graphics, 80 ms, one job in flight | 440.4 | −13.2% | 33.5 | 35.7 | 115 ms | 67 ms median (~15 fps), max 121 ms | 33 ms median, 13% late |
+| compute, 80 ms | 450.9 | −11.2% | 33.2 | 35.6 | 114 ms | 0.4% late (probe partial) | 0.2% late, max 65 ms |
+| compute, LOW, 80 ms | 436.0 | −14.1% | 33.8 | 37.1 | 112 ms | 0.4% late, max 1.0 s | 0.5% late (partial) |
+| compute, LOW, 1000 ms | 486.1 | −4.2% | 33.6 | 36.1 | 1.08 s | 0.7% late, max 0.65 s | 0.3% late, max 152 ms |
+| compute, LOW, 150 ms | 449.1 | −11.5% | 32.4 | 32.7 | 201 ms | 0.6% late, max 1.0 s | 0.1% late, max 67 ms |
+| **compute, 150 ms (default)** | **470.4** | **−7.3%** | 33.5 | 35.6 | 210 ms | **0.6% late, max 71 ms** | **0.2% late, max 67 ms** |
+
+Two compute probes (marked partial) stopped receiving frames partway (window covered); the last three rows
+were re-measured with the window kept visible.
+
+Standard benchmarks, graphics queue (`CITRON_QUEUE=graphics`) vs the new default, alternating, outputs equal
+to `test/reference-880m/base`:
+
+| | graphics | compute (default) |
+|---|---:|---:|
+| `citron-bench dflash`, summary, temperature 0 | 62.60 / 62.05 tok/s | 61.38 / 60.55 tok/s |
+| `citron-bench ordinary`, summary, decode | 33.76 / 33.91 tok/s | 33.90 / 33.25 tok/s |
+
+(The 66.9 tok/s DFlash2 figure of the ntfs3 section was a different session; both queues measure lower today.)
