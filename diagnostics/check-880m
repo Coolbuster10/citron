@@ -48,6 +48,9 @@ references = File.join(root, 'test/reference-880m', model_name, options[:exact] 
 FileUtils.mkdir_p(references) if options[:save]
 env = {'CITRON_ANY_GPU' => '1', 'CITRON_TUNE' => options[:exact] ? 'exact' : ''}
 env['CITRON_MAX_PREFILL_BATCH'] = nil
+# Outputs do not depend on the power profile: let bin/citron-bench run in the current one.
+profile = File.exist?('/sys/firmware/acpi/platform_profile') && File.read('/sys/firmware/acpi/platform_profile').strip
+env['CITRON_BENCH_PROFILE'] = profile if profile
 failed = false
 selected.each do |name|
   mode, prompt, context, limit, *extra = tests.fetch(name)
