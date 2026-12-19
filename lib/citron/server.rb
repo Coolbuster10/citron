@@ -358,8 +358,11 @@ module Citron
             call_bytes = nil
           elsif call_bytes
             call_bytes << Vocab.piece(@vocab,id)
-          elsif id == @tool_start && !thinking && conversation && !conversation.tools.empty?
+          elsif id == @tool_start && conversation && !conversation.tools.empty?
+            # A call can come straight from the reasoning, without </think> (seen
+            # after a tool result): it ends the reasoning, as </think> would.
             output.finish
+            field, thinking = :content, false
             output = Output.new(stops, &emit)
             call_bytes = +''.b
           elsif thinking && id == @end_thinking

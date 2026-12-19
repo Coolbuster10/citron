@@ -221,6 +221,38 @@ class ServerTest < Minitest::Test
     assert_equal 'tool_calls',events.last.dig('choices',0,'finish_reason')
   end
 
+  # After a tool result the model may call a tool straight from its reasoning,
+  # without </think>. The call must still be parsed, and it ends the reasoning.
+  def test_tool_call_straight_from_reasoning
+    @server.instance_variable_set(:@reasoning, 'high')
+    @server.instance_variable_set(:@tool_start, 1)
+    @server.instance_variable_set(:@tool_end, 3)
+    @server.instance_variable_set(:@end_thinking, 9)
+    tools = [{type:'function',function:{name:'lookup',parameters:{type:'object',properties:{q:{type:'string'}}}}}]
+    pieces = ['Let me look.','',"\n<function=lookup>\n<parameter=q>\nessay\n</parameter>\n</function>\n",'']
+    [false, true].each do |stream|
+      status, body = request({messages:[{role:'user',content:'Find it.'}], tools: tools, stream: stream}, pieces: pieces)
+      assert_equal 200, status
+      if stream
+        events = body.scan(/^data: (\{.*\})$/).flatten.map { |line| JSON.parse(line) }
+        deltas = events.map { |e| e.dig('choices',0,'delta') || {} }
+        calls = deltas.flat_map { |d| d['tool_calls'] || [] }
+        reasoning = deltas.map { |d| d['reasoning_content'].to_s }.join
+        content = deltas.map { |d| d['content'].to_s }.join
+        finish = events.filter_map { |e| e.dig('choices',0,'finish_reason') }.last
+      else
+        reply = JSON.parse(body)
+        message = reply.dig('choices',0,'message')
+        calls, reasoning, content = message['tool_calls'] || [], message['reasoning_content'].to_s, message['content'].to_s
+        finish = reply.dig('choices',0,'finish_reason')
+      end
+      assert_equal [['lookup', '{"q":"essay"}']], calls.map { |c| [c.dig('function','name'), c.dig('function','arguments')] }
+      assert_equal 'Let me look.', reasoning
+      assert_equal '', content
+      assert_equal 'tool_calls', finish
+    end
+  end
+
   def test_ui_pre_encode_never_generates_a_continuation
     _, body = request({messages:[{role:'user',content:'Hello'}], n_predict:0}, pieces:['unused'])
     reply = JSON.parse(body)
