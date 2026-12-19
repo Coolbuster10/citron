@@ -61,14 +61,18 @@ module Citron
     SPACING = 8192
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
     # device_losses, invalid_outputs: GPU faults survived; gpu_error: why a rebuild failed.
-    attr_reader :cached_tokens, :device_losses, :invalid_outputs, :gpu_error
+    # draft_stats: the last generation's DFlash2 proposals ({proposed:, accepted:}), or nil.
+    attr_reader :cached_tokens, :device_losses, :invalid_outputs, :gpu_error, :draft_stats
 
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 1024,
-                   storage: :ram, images: nil)
+                   storage: :ram, images: nil, ngram: nil, governor: nil)
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
       @file_backed = storage == :file
-      @images = images
+      # ngram: the n-gram table GGUF if not the model's second shard. governor: the
+      # DFlash2 governor, kept per model across caches (a model swap builds a new cache).
+      @images, @ngram = images, ngram
+      @governor = governor || (DFlash2::Governor.new if draft)
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
       @session_limit, @budget = sessions, ram_mib*1024**2
@@ -170,6 +174,7 @@ module Citron
       sampling = sampling.for_generation(@vocab, ids)
       bind(sampling,ids.size-1)
       @gpu_error = nil
+      @draft_stats = nil
       boundary = ids.size - 1
       position = select_session(key,ids,boundary,reuse)
       unless position == @target.position
@@ -227,7 +232,10 @@ module Citron
       if @drafter
         adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
         DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
-                       Random.new(seed ^ 0x85ebca6b),(ENV['CITRON_DFLASH2_CONFIDENCE'] || 0.35).to_f,adaptive,&emit)
+                       Random.new(seed ^ 0x85ebca6b),(ENV['CITRON_DFLASH2_CONFIDENCE'] || 0.35).to_f,adaptive,
+                       # Greedy decoding always drafts; sampled decoding drafts only while it pays.
+                       governor: sampling.greedy_throughout? ? nil : @governor,
+                       stats: (@draft_stats = {proposed: 0, accepted: 0}),&emit)
       else
         limit.times do |i|
           break if Vocab.eog?(@vocab,token)
@@ -244,6 +252,11 @@ module Citron
       raise
     end
 
+    # Load the GPU state a generation with these settings needs, ahead of it.
+    def prepare(sampling, ids)
+      bind(sampling.for_generation(@vocab, ids), ids.size-1)
+    end
+
     private
 
     def bind(sampling,prompt_tokens)
@@ -258,7 +271,7 @@ module Citron
       draft = DraftGraph.new(@draft,8,target:@model) if @draft
       Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
                          taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
-                         lifetime:@lifetime,prompt_tokens:prompt_tokens) do |target|
+                         lifetime:@lifetime,prompt_tokens:prompt_tokens,ngram:@ngram) do |target|
         @target = target
         target.images = @images if @images
         draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }

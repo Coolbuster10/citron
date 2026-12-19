@@ -1118,10 +1118,11 @@ module Citron
   # The 21 GB PLE table stays on the host. Fetch only the sixteen rows
   # selected for this position, using the checkpoint's unsigned 64-bit hash.
   class Qwen4Embedding
-    def initialize(model)
+    # ngram: the n-gram (PLE) table GGUF, if not the model's second shard.
+    def initialize(model, ngram: nil)
       @embedding = model.tensors.fetch('token_embd.weight')
       @copies = model.metadata.fetch('qwen4exp.hyper_connection.count')
-      shard_path = Qwen4Embedding.ngram_path(model.path)
+      shard_path = ngram || Qwen4Embedding.ngram_path(model.path)
       shard = GGUF.new(shard_path)
       # A standalone n-gram table (no split metadata) can serve as the second shard.
       raise 'expected second Qwen4 shard' unless shard.metadata.fetch('split.no', 1) == 1
