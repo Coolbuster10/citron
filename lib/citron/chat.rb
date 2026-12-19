@@ -1,4 +1,3 @@
-require 'base64'
 require 'json'
 require 'securerandom'
 require_relative 'sampling'
@@ -172,7 +171,7 @@ module Citron
       url = image.is_a?(Hash) ? image['url'] : image
       match = %r{\Adata:image/[\w.+-]+;base64,(.*)\z}m.match(url.to_s)
       raise ArgumentError, 'expected an image as a base64 data URL' unless match
-      Base64.decode64(match[1])
+      match[1].unpack1('m')   # Base64.decode64 without the base64 gem
     end
 
     def render_call(call)
