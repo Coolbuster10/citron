@@ -19,6 +19,14 @@
 
 ### PrefillPacer
 
+**On the `ad5f81d` rebuild** the ladder moved onto upstream's reusable tail slots 25–30 (batch−128, 1024, 256,
+2048, 512, 128). Upstream records 25–27 for a known 4096 batch and 28–30 only for cached graphs; with
+`ladder: true` (integrated GPUs, from `Compute.integrated_gpu?`, a native probe that answers before any
+context exists) every slot narrower than the batch is recorded, and the pacer chooses among them. Discrete
+GPUs keep upstream's tail modes, prefill loop and single submissions. On the 49K RFC prompt the pacer runs
+`2x256 23x2048 1x1024 1x512 1x128 1x18`, the same plan as before for the base model. The notes below are from
+the first version (`LADDER_MODES`, slots 25–29).
+
 - Every graph records full schedules at 256…4096 below its widest batch (`LADDER_MODES`, extra
   command slots 25–29; `EXTRA_COMMANDS` 23 → 28). The tails (aligned bulk, 32, short) remain.
 - The pacer starts at 256, times every batch (wall time of the submission), and picks the widest
@@ -60,6 +68,15 @@
 
 ## Images (goal 1)
 
+**Superseded on the rebuild over upstream `ad5f81d` (2026-12-19):** upstream now has images (its `Images` class,
+negative image ids, `RotaryPositions`, mtmd on the CPU), so this port's own path (vision.c, vision.rb,
+rope_positions.rb, the shader RoPE change) was dropped. Still this branch's: http(s) image URLs, a per-model
+`mmproj` in `--config`, and the note for image parts sent to a model without a projector. Old vs new on the
+same two newspaper questions (greedy, same projector): identical answers; teacher-forcing llama.cpp's answers
+(4897f0762) gives the same agreement for both (q0 59/64 top-1, TV 0.062; q1 31/38, TV 0.129); logits are
+bit-identical except `<|image_pad|>`, 1.5 lower on upstream's path, which puts image rows into the presence
+penalty history as 248056. The notes below describe the dropped implementation.
+
 - Projector `qwen3vl_merger`, 27 ViT layers, 2×2 merge, output 2048 wide = the text embedding; no deepstack
   (all `is_deepstack_layers` are 0). llama.cpp's `mtmd` (static, `LLAMA_BUILD_MTMD`, video off) encodes on
   the CPU: 1.3 s for a 640×488 image, +865 MiB RSS, no GPU memory. Loaded on the first image.
@@ -77,8 +94,13 @@
 - Image rows are negative ids: -((sha256[0,48 bits] << 12) | row) - 1. The prompt cache compares them like
   tokens. Mapped to 248056 for the embedding gather and n-gram table; never put in the penalty history.
 - Encoded images are cached (512 MiB) for later turns; a request's own images are never evicted.
-- http(s) image URLs: like llama-server without `--media-allow-private-urls`: loopback, RFC 1918,
-  link-local, 100.64/10 (Tailscale), ULA refused; the checked address is the one connected to.
+- http(s) image URLs (`lib/citron/image_fetch.rb`, kept on the rebuild): like llama-server without
+  `--media-allow-private-urls`. The host is resolved and refused if any address is in a non-public range
+  (this network, RFC 1918, carrier-grade NAT 100.64/10 as used by Tailscale, loopback, link-local, IETF
+  assignments, benchmarking, multicast, reserved; IPv6 unspecified/IPv4-compatible, loopback, NAT64, 6to4,
+  discard, ULA, link-local, site-local, multicast; IPv4-mapped checked as IPv4). The connection goes to the
+  checked address, never through an environment proxy; each redirect (at most three) is checked the same
+  way. `test/image_fetch_test.rb` covers each range and redirects to private, loopback and mapped addresses.
 - Verification: llama.cpp's own top-1 for a borderline first token flips with its encoder device, so
   first-token comparisons are not decisive. Teacher forcing llama.cpp's answer through Citron
   (`audit_logits` per step) is; see BENCHMARKS-880M.md.
@@ -222,8 +244,8 @@
 
 ## Tooling
 
-- `rake test` needs minitest 5 (minitest 6 removed `stub`); it is not installed system-wide here.
-  This session used an unpacked copy via `RUBYLIB`.
+- `rake test`: upstream's tests use `minitest/mock`, which on Minitest 6 is the separate gem minitest-mock
+  (plus drb). Neither is installed system-wide here; the rebuild used unpacked copies via `RUBYLIB`.
 
 ## Long-prompt references and the batch plan (2026-12-19)
 
@@ -240,3 +262,22 @@
   overlapping-temporaries fix (b88ec9e).
 - `test/reference-880m/swift/rfc.txt` was re-saved from the new build's uncapped output; it now corresponds to the
   upstream width plan. `check-880m` prints each test's batch plan so a future mismatch can be told apart.
+
+## Rebuild on upstream `ad5f81d` (2026-12-19)
+
+- Rebuilt from upstream `ad5f81d` by replaying the `radeon-igpu` branch, not merged: native code by 3-way merge
+  (compute.c: upstream's GPU ranking extended with STRIX/KRACKAN and the `CITRON_ANY_GPU` override; our
+  heap-size fallback kept), Ruby ported onto upstream's structure.
+- Taken from upstream instead of ours: images (above), the chat message tokenizer (`Chat.tokens`), the
+  `--cache-size` name (`--cache-ram` kept as an alias), `--model-id` (replaces `CITRON_MODEL_ID`), test doubles
+  (`minitest/mock` instead of test/stub.rb), and upstream's overlapping-temporaries fix (b88ec9e).
+- Dropped: the old check that refused `<|image_pad|>` written as text (upstream's tokenizer never makes that
+  token from text; a test covers it).
+- Fixed upstream on the way: chat.rb required the base64 gem, not a default gem on Ruby 3.4 (the server did not
+  load).
+- Kept as ours: GTT allocation fallback, device-loss and invalid-output recovery, compute queue, segmented jobs
+  and the pacer (now on upstream's slots), token splits (DeltaNet 256, PLE half-plane and gated sparse 512),
+  n-gram prefetch, the DFlash2 governor, `--config` with hot swap, `/v1/messages`, the "Request done" log line,
+  effort aliases, tool calls from the reasoning, http(s) image URLs.
+- Outputs: every 880M reference reproduced except Swift's 49K RFC answer (see "Long-prompt references and the
+  batch plan"). Speeds equal or slightly above the previous port; BENCHMARKS-880M.md has the comparison.

@@ -1,7 +1,7 @@
 # Benchmarks on the Radeon 880M (Vivobook S14)
 
 Ryzen AI 9 365, Radeon 880M (gfx1150, 12 CUs), 30.5 GiB LPDDR5X-7500, kernel 7.3, Mesa RADV.
-**Power profile: "balanced"** for every run in this file (`/sys/firmware/acpi/platform_profile`).
+**Power profile: "balanced"** for every run in this file unless a section says otherwise (`/sys/firmware/acpi/platform_profile`).
 Since 2026-12-14 `bin/citron-bench` and `diagnostics/sweep-tuning` write the profile as the first line of
 each run and refuse to run in any other profile (`lib/citron/power_profile.rb`); `diagnostics/check-880m`
 (outputs only) states it without requiring it. Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, drafter `DFlash2-Q8_0`.
@@ -342,3 +342,60 @@ to `test/reference-880m/base`:
 | `citron-bench ordinary`, summary, decode | 33.76 / 33.91 tok/s | 33.90 / 33.25 tok/s |
 
 (The 66.9 tok/s DFlash2 figure of the ntfs3 section was a different session; both queues measure lower today.)
+
+## 2026-12-19 — rebuild on upstream `ad5f81d` (branch radeon-igpu-next)
+
+New: this branch on upstream `ad5f81d` (benchmarks at `43dc9cb`; later commits change only docs, references and
+diagnostics). Old: the previous port, `40638a0` (`~/citron`), built separately. Kernel 7.3.9-2-cachyos, Mesa
+RADV, models on ntfs3, plugged in, both profiles measured the same evening. Each profile: two rounds
+alternating new/old of ord, dflash, code, rfc (commands above; ord without `--profile decode`), then the
+server as the `llm` launcher starts it (context 32768, `--cache-size 2048 --cache-sessions 2`,
+`CITRON_DFLASH2_CONFIDENCE=0.25`, no prefill cap) with and without the drafter, with the goal-0b client
+(prose: three prompts × two rounds, temperature 1.0, 700 tokens; math: temperature 0, 1500-token cap,
+reasoning off). The old build's bench refuses non-balanced profiles; for its performance runs a preloaded
+file (`RUBYOPT=-r`) set the accepted profile, without changing that tree. Temperatures: 63–70 °C (balanced),
+46–70 °C (performance). Every output equals `test/reference-880m/base`.
+
+| Test | balanced, new | balanced, old | performance, new | performance, old |
+|---|---|---|---|---|
+| ord decode, tok/s | 33.80 / 33.54 | 32.69 / 32.63 | 33.24 / 33.63 | 33.41 / 33.84 |
+| dflash, tok/s | 63.30 / 60.58 | 60.73 / 59.43 | 61.60 / 59.84 | 61.81 / 62.35 |
+| code decode, tok/s | 33.56 / 33.36 | 33.58 / 33.09 | 32.93 / 33.53 | 33.47 / 33.13 |
+| rfc prefill, 49,299 tokens, no cap, tok/s | 475.7 / 463.8 | 456.5 / 446.6 | 500.4 / 490.8 | 509.6 / 495.7 |
+| rfc batch plan | 2x256 23x2048 1x1024 1x512 1x128 1x18 | same | same | same |
+| load to ready at 64K context, s | 12.1 / 14.6 | 12.3 / 14.6 | 12.4 / 14.1 | 11.5 / 14.3 |
+| peak RAM in use during load (64K), GiB | 20.1 / 20.4 | 20.1 / 20.9 | 21.8 / 20.1 | 20.5 / 21.0 |
+| peak RAM in use, prefill + decode at 64K, GiB | 21.4 / 20.8 | 21.0 / 21.2 | 21.5 / 20.6 | 20.5 / 21.3 |
+| peak GTT (GPU memory), GiB | 16.8 / 15.8 | 15.7 / 15.7 | 16.9 / 16.0 | 16.8 / 16.7 |
+| server prose t=1.0, no drafter, tok/s | 32.49 | 32.76 | 32.84 | 33.18 |
+| server prose t=1.0, drafter + governor, tok/s | 32.05 | 31.96 | 31.88 | 31.88 |
+| server math t=0, no drafter / drafter, tok/s | 32.75 / 71.28 | 33.05 / 71.62 | 33.16 / 72.16 | 28.94 / 73.60 |
+| server start + first request (32K), s | 15.3 | 13.4–15.5 | 15.9–16.5 | 15.3–16.9 |
+
+"RAM in use" is MemTotal − MemAvailable sampled every 0.5 s, including 5.0–6.4 GiB already in use by the
+desktop before each run; the process's own RSS stays under 1.8 GiB (weights live in GTT and the page cache).
+The old build's no-drafter math run at 28.94 is a one-off (no other run of it was below 32.6).
+
+Findings: same outputs, same batch plans; decode within ±2% between builds in both profiles; prefill
++4% (balanced) and −1 to −2% (performance), within run-to-run spread. Performance profile: prefill +5%,
+decode unchanged (memory-bound). Phase-3 runs the day before measured 496.8 (new) vs 473.8 (old) tok/s on
+the RFC prompt in balanced.
+
+check-880m (balanced): base, base `--exact`, SC117 and Swift ord/dflash/code reproduced; Swift rfc changed at
+the first token and was re-saved (NOTES-880M.md, "Long-prompt references and the batch plan"); rerun in
+performance: same as the new reference.
+
+Desktop during the 49K prefill, `diagnostics/frame-probe` (60 Hz, window kept on top, balanced, one run per
+build). **Recomputed from the frame logs over the prefill window** (from model ready to the end of the run,
+the window start reconstructed from the bench log; ±2 s changes nothing), not measured end to end by the
+script, whose window was wrong in that run:
+
+| Build | late (>1.5× median) | p50 | p99 | max | >50 ms | >100 ms | prefill |
+|---|---|---|---|---|---|---|---|
+| new | 0.5% (33/6,102) | 16.7 ms | 17.0 ms | 64.9 ms | 3 | 0 | 472.3 tok/s |
+| old | 0.7% (42/5,957) | 16.7 ms | 17.1 ms | 51.1 ms | 2 | 0 | 482.7 tok/s |
+| old, 2026-12-14 (above) | 0.6% | — | — | 71 ms | — | — | 470.4 tok/s |
+
+Recovery (server): a simulated device loss is retried (200); invalid GPU output after tokens were streamed ends
+the stream with an error event and `[DONE]` (non-streaming: HTTP 500), the same in the old build; a real ring
+reset (`CITRON_DEBUG_LOSE_DEVICE=real`) is rebuilt in 14.7 s and retried.
