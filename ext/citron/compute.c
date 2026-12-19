@@ -121,22 +121,46 @@ static unsigned chain_count(VALUE array, VALUE count) {
     return n;
 }
 
-static VALUE run_chain(VALUE self, VALUE array, VALUE count, VALUE mode) {
+// The optional last argument splits a submission into GPU jobs: nil/false one job,
+// true one per layer group, an Integer n jobs of at most n ms of measured segments.
+static int job_mode(VALUE jobs) {
+    if (NIL_P(jobs) || jobs == Qfalse) return 0;
+    if (jobs == Qtrue) return -1;
+    int n = NUM2INT(jobs);
+    if (n < 1) rb_raise(rb_eArgError, "the job budget must be at least 1 ms");
+    return n;
+}
+
+static VALUE r_split(VALUE self, VALUE ctx) { return INT2NUM(citron_split(gpu(ctx))); }
+static VALUE r_time_segments(VALUE self, VALUE ctx) { return INT2NUM(citron_time_segments(gpu(ctx))); }
+static VALUE r_longest_segment(VALUE self, VALUE ctx, VALUE mode) { return DBL2NUM(citron_longest_segment(gpu(ctx), NUM2INT(mode))); }
+static VALUE r_job_stats(VALUE self) {
+    double s[3];
+    citron_job_stats(s);
+    return rb_ary_new_from_args(3, DBL2NUM(s[0]), DBL2NUM(s[1]), DBL2NUM(s[2]));
+}
+
+// An optional last argument submits one job per group (prompt batches).
+static VALUE run_chain(int argc, VALUE *argv, VALUE self) {
+    VALUE array, count, mode, separate;
+    rb_scan_args(argc, argv, "31", &array, &count, &mode, &separate);
     unsigned n = chain_count(array, count);
     VALUE storage;
     Compute **items = RB_ALLOCV_N(Compute *, storage, n);
     chain(array, items, n);
-    int status = citron_run_chain(items, n, NUM2INT(mode));
+    int status = citron_run_chain(items, n, NUM2INT(mode), job_mode(separate));
     RB_ALLOCV_END(storage);
     return INT2NUM(status);
 }
 
-static VALUE run_target(VALUE self, VALUE array, VALUE count, VALUE head, VALUE mode, VALUE restore, VALUE checkpoint) {
+static VALUE run_target(int argc, VALUE *argv, VALUE self) {
+    VALUE array, count, head, mode, restore, checkpoint, separate;
+    rb_scan_args(argc, argv, "61", &array, &count, &head, &mode, &restore, &checkpoint, &separate);
     unsigned n = chain_count(array, count);
     VALUE storage;
     Compute **items = RB_ALLOCV_N(Compute *, storage, n);
     chain(array, items, n);
-    int status = citron_run_target(items, n, NUM2INT(head), NUM2UINT(mode), NUM2INT(restore), NUM2INT(checkpoint));
+    int status = citron_run_target(items, n, NUM2INT(head), NUM2UINT(mode), NUM2INT(restore), NUM2INT(checkpoint), job_mode(separate));
     RB_ALLOCV_END(storage);
     return INT2NUM(status);
 }
@@ -144,6 +168,10 @@ static VALUE run_target(VALUE self, VALUE array, VALUE count, VALUE head, VALUE 
 static VALUE r_workspace_masks(VALUE self, VALUE ctx, VALUE private_mask, VALUE shared_mask) {
     citron_workspace_masks(gpu(ctx), NUM2UINT(private_mask), NUM2UINT(shared_mask));
     return Qnil;
+}
+
+static VALUE r_integrated(VALUE self, VALUE ctx) {
+    return citron_integrated(gpu(ctx)) ? Qtrue : Qfalse;
 }
 
 static VALUE r_device_name(VALUE self, VALUE ctx) {
@@ -242,6 +270,14 @@ static VALUE r_add_wave32_variant(VALUE self, VALUE ctx, VALUE shader, VALUE len
         NUM2UINT(count) ? citron_buffer_input(values, sizeof(uint32_t) * NUM2UINT(count)) : NULL));
 }
 
+static VALUE r_add_wave64_variant(VALUE self, VALUE ctx, VALUE shader, VALUE length, VALUE count, VALUE values) {
+    return INT2NUM(citron_add_wave64_variant(gpu(ctx),
+        citron_buffer_input(shader, NUM2SIZET(length)),
+        NUM2SIZET(length),
+        NUM2UINT(count),
+        NUM2UINT(count) ? citron_buffer_input(values, sizeof(uint32_t) * NUM2UINT(count)) : NULL));
+}
+
 static VALUE r_dispatch(VALUE self, VALUE ctx, VALUE params, VALUE groups) {
     citron_dispatch(gpu(ctx), citron_buffer_input(params, 16), NUM2UINT(groups));
     return Qnil;
@@ -333,10 +369,15 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "mapped", mapped, 1);
     rb_define_singleton_method(mod, "compact_staging", compact, 3);
     rb_define_singleton_method(mod, "transfer_address", transfer, 3);
-    rb_define_singleton_method(mod, "run_chain", run_chain, 3);
-    rb_define_singleton_method(mod, "run_target", run_target, 6);
+    rb_define_singleton_method(mod, "run_chain", run_chain, -1);
+    rb_define_singleton_method(mod, "split", r_split, 1);
+    rb_define_singleton_method(mod, "time_segments", r_time_segments, 1);
+    rb_define_singleton_method(mod, "longest_segment", r_longest_segment, 2);
+    rb_define_singleton_method(mod, "job_stats", r_job_stats, 0);
+    rb_define_singleton_method(mod, "run_target", run_target, -1);
     rb_define_singleton_method(mod, "workspace_masks", r_workspace_masks, 3);
     rb_define_singleton_method(mod, "device_name", r_device_name, 1);
+    rb_define_singleton_method(mod, "integrated?", r_integrated, 1);
     rb_define_singleton_method(mod, "host_table_offset", r_host_table_offset, 1);
     rb_define_singleton_method(mod, "upload_region", r_upload_region, 3);
     rb_define_singleton_method(mod, "upload", r_upload, 1);
@@ -354,6 +395,7 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "add_matrix_kernel", r_add_matrix_kernel, 4);
     rb_define_singleton_method(mod, "add_variant", r_add_variant, 5);
     rb_define_singleton_method(mod, "add_wave32_variant", r_add_wave32_variant, 5);
+    rb_define_singleton_method(mod, "add_wave64_variant", r_add_wave64_variant, 5);
     rb_define_singleton_method(mod, "dispatch", r_dispatch, 3);
     rb_define_singleton_method(mod, "record", r_record, 4);
     rb_define_singleton_method(mod, "record_grid", r_record_grid, 6);

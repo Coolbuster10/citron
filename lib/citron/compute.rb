@@ -64,7 +64,28 @@ module Citron
       end
     end
 
+    # VK_ERROR_DEVICE_LOST: the kernel reset the GPU, for example after a job ran past
+    # its timeout. Every context on the device is dead and must be freed and recreated.
+    class DeviceLost < RuntimeError; end
+    # The GPU finished but its candidates are unusable (a token id outside the
+    # vocabulary, a NaN logit, no finite top logit): handled like a lost device.
+    class InvalidOutput < DeviceLost; end
+    DEVICE_LOST = -4
+
+    # Check candidate rows of (uint32 id, float32 logit) pairs; row 0 of each is the top
+    # candidate. Lower candidates may be -inf (masked tokens), never NaN.
+    def self.check_candidates(rows, vocab_size, where)
+      rows.each_with_index do |row, i|
+        pairs = row.unpack('L<e' * (row.bytesize / 8)).each_slice(2)
+        bad = pairs.find { |id, logit| id >= vocab_size || logit.nan? }
+        bad ||= pairs.first unless pairs.first&.last&.finite?
+        next unless bad
+        raise InvalidOutput, format('GPU returned an invalid %s candidate (row %d: token id %d, logit %p)', where, i, *bad)
+      end
+    end
+
     def self.check(status)
+      raise DeviceLost, "Vulkan returned #{status} (device lost)" if status == DEVICE_LOST
       raise "Vulkan returned #{status}" unless status.zero?
     end
 

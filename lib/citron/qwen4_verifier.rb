@@ -414,7 +414,22 @@ module Citron
 
     private
 
+    # Fault injection for recovery tests. CITRON_DEBUG_LOSE_DEVICE=N reports a lost
+    # device instead of running the Nth prompt batch of this process. With =real, the
+    # first prompt batch is preceded by the widest prompt schedule as one GPU job, which
+    # outlasts the kernel's timeout on a slow GPU, so the kernel really resets it.
+    @@prompt_batches = 0
+
     def run(mode,head,checkpoint:false)
+      if !head && (fault = ENV['CITRON_DEBUG_LOSE_DEVICE'])
+        @@prompt_batches += 1
+        if fault == 'real' && @@prompt_batches == 1
+          warn "citron: CITRON_DEBUG_LOSE_DEVICE=real: running #{@batch} prompt tokens as one GPU job"
+          Compute.check(Compute.run_target(@chain,@active.size,0,1,-1,0))
+        elsif @@prompt_batches == fault.to_i
+          raise Compute::DeviceLost, "simulated device loss at prompt batch #{fault}"
+        end
+      end
       Compute.check(Compute.run_target(@chain,@active.size,head ? 1 : 0,mode,@deferred_restore || -1,checkpoint ? 1 : 0))
       @deferred_restore = nil
     end
@@ -453,7 +468,13 @@ module Citron
       return unless head
       graph,_,arena = @active.last
       bytes = @candidates*8
-      ids.size.times.map { |i| arena[graph.output*4+i*bytes,bytes] }
+      rows = ids.size.times.map { |i| arena[graph.output*4+i*bytes,bytes] }
+      # Fault injection: CITRON_DEBUG_INVALID_OUTPUT=N corrupts the Nth head output of this process.
+      if (n = ENV['CITRON_DEBUG_INVALID_OUTPUT']) && (@@head_outputs = (defined?(@@head_outputs) ? @@head_outputs : 0) + 1) == n.to_i
+        rows[0] = [0xffffffff, Float::NAN].pack('L<e') + rows[0].byteslice(8..)
+      end
+      Compute.check_candidates(rows, @embedding.vocab_size, 'target')
+      rows
     end
   end
 end

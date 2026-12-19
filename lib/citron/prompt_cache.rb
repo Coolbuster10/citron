@@ -60,7 +60,8 @@ module Citron
     class Cancelled < StandardError; end
     SPACING = 8192
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
-    attr_reader :cached_tokens
+    # device_losses, invalid_outputs: GPU faults survived; gpu_error: why a rebuild failed.
+    attr_reader :cached_tokens, :device_losses, :invalid_outputs, :gpu_error
 
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 1024,
                    storage: :ram, images: nil)
@@ -74,6 +75,7 @@ module Citron
       @parked = []
       @checkpoints = {}
       @model, @vocab, @capacity, @draft, @gpu_index = model, vocab, capacity, draft, gpu_index
+      @device_losses = @invalid_outputs = 0
     end
 
     def close
@@ -123,9 +125,51 @@ module Citron
       [[@spill.store(parts),parts.map(&:bytesize),target.last],draft]
     end
 
-    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
+    # A GPU fault (a lost device after a ring reset, or unusable output) leaves every
+    # context suspect: attempt releases them, and the state is rebuilt at once,
+    # re-uploading the weights. Parked sessions are host copies and stay valid.
+    # The request is retried once if no token has been emitted yet.
+    def generate(ids, limit, **options)
+      attempts = 0
+      begin
+        emitted = false
+        attempt(ids, limit, **options) do |id|
+          emitted = true
+          yield id
+        end
+      rescue Compute::DeviceLost => e
+        attempts += 1
+        if e.is_a?(Compute::InvalidOutput)
+          @invalid_outputs += 1
+          warn "citron: GPU output invalid (#{@invalid_outputs} since start): #{e.message}; rebuilding Vulkan state"
+        else
+          @device_losses += 1
+          warn "citron: GPU device lost (#{@device_losses} since start): #{e.message}; rebuilding Vulkan state"
+        end
+        rebuild(options.fetch(:sampling).for_generation(@vocab, ids), ids.size-1)
+        retrying = attempts == 1 && !emitted
+        warn "citron: Vulkan state rebuilt, #{retrying ? 'retrying the request' : 'failing the request'}"
+        retry if retrying
+        raise
+      end
+    end
+
+    private def rebuild(sampling, prompt_tokens)
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      bind(sampling, prompt_tokens)
+      @gpu_error = nil
+      warn 'citron: GPU rebuild took %.1f s' % (Process.clock_gettime(Process::CLOCK_MONOTONIC)-started)
+    rescue StandardError => e
+      @gpu_error = "GPU fault and the rebuild failed: #{e.message}"
+      warn "citron: #{@gpu_error}"
+      release_graph
+      raise
+    end
+
+    private def attempt(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
       sampling = sampling.for_generation(@vocab, ids)
       bind(sampling,ids.size-1)
+      @gpu_error = nil
       boundary = ids.size - 1
       position = select_session(key,ids,boundary,reuse)
       unless position == @target.position
@@ -183,7 +227,7 @@ module Citron
       if @drafter
         adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
         DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
-                       Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
+                       Random.new(seed ^ 0x85ebca6b),(ENV['CITRON_DFLASH2_CONFIDENCE'] || 0.35).to_f,adaptive,&emit)
       else
         limit.times do |i|
           break if Vocab.eog?(@vocab,token)

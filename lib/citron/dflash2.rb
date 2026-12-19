@@ -110,8 +110,12 @@ module Citron
       proposals = []
       confidences = [] if adaptive
       (width-1).times do |i|
-        ids = raw.byteslice(i*1088,64).unpack('e16').map(&:to_i)
+        ids = raw.byteslice(i*1088,64).unpack('e16')
         logits = raw.byteslice(i*1088+64*(1+predecessor),64).unpack('e16')
+        unless ids.all? { |id| id.finite? && id >= 0 && id < handle.vocab_size } && logits.none?(&:nan?) && logits.first.finite?
+          raise Compute::InvalidOutput, "GPU returned an invalid draft candidate (position #{i})"
+        end
+        ids.map!(&:to_i)
         # Stop before drawing the next proposal, so all retained draws still
         # follow the q used by the rejection sampler. In greedy mode use the
         # untempered distribution for the confidence test.

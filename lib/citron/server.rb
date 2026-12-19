@@ -145,7 +145,7 @@ module Citron
       method = req.request_method
       model = {id: @name, object: 'model', created: @created, owned_by: 'citron'}
       result = case route
-               when '/health' then {status: 'ok'}
+               when '/health' then return health(res)
                when '/props' then properties
                when '/tools' then []
                when '/slots' then [{id: 0, is_processing: @slot.locked?, n_ctx: @capacity}]
@@ -182,6 +182,15 @@ module Citron
          n_predict: @max_output_tokens || -1, temperature: @defaults.temperature, reasoning_temperature: @defaults.reasoning_temperature,
          top_k: @defaults.top_k, top_p: @defaults.top_p, min_p: @defaults.min_p,
          presence_penalty: @defaults.presence_penalty, repeat_penalty: @defaults.repetition_penalty}}}
+    end
+
+    # 503 while a GPU fault could not be rebuilt; the next request tries again.
+    def health(res)
+      failure = @cache.gpu_error
+      counts = {device_losses: @cache.device_losses, invalid_outputs: @cache.invalid_outputs}
+      res.status = 503 if failure
+      res.body = JSON.generate(failure ? {status: 'error', error: {message: failure, type: 'unavailable_error', code: 503}, **counts}
+                                        : {status: 'ok', **counts})
     end
 
     def error(res, status, message, code = nil)

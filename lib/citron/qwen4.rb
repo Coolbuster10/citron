@@ -17,7 +17,16 @@ module Citron
     BACKBONE_MATRIX_FORMATS = %w[Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
     attr_reader :ple_input, :rope_input
 
-    def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil)
+    # CITRON_MAX_PREFILL_BATCH caps the batch (the largest supported size at or below),
+    # for a smaller prompt workspace or GPUs too slow for wide batches.
+    def self.prefill_batch(tokens, **options)
+      batch = prefill_batch_default(tokens, **options)
+      cap = ENV['CITRON_MAX_PREFILL_BATCH'].to_i
+      return batch unless cap.positive? && batch > cap
+      [8192,4096,2048,1024,768,512,256,128,64,32].find { |b| b <= cap } || 32
+    end
+
+    def self.prefill_batch_default(tokens, verifier: false, model: nil, capacity: nil, looped: nil)
       return 32 if tokens < 4096
       # Leave room for the two extra passes' KV and recurrent state at 256K.
       return 128 if looped
@@ -1112,9 +1121,10 @@ module Citron
     def initialize(model)
       @embedding = model.tensors.fetch('token_embd.weight')
       @copies = model.metadata.fetch('qwen4exp.hyper_connection.count')
-      shard_path = model.path.sub(/-00001-of-00002\.gguf\z/, '-00002-of-00002.gguf')
+      shard_path = Qwen4Embedding.ngram_path(model.path)
       shard = GGUF.new(shard_path)
-      raise 'expected second Qwen4 shard' unless shard.metadata['split.no'] == 1
+      # A standalone n-gram table (no split metadata) can serve as the second shard.
+      raise 'expected second Qwen4 shard' unless shard.metadata.fetch('split.no', 1) == 1
       @table = shard.tensors.fetch('per_layer_token_embd.weight')
       @multipliers, @offsets, @sizes, @per_gram, @eos = %w[layer_multipliers head_offsets head_vocab_sizes heads_per_ngram eos_token_id].map { |k| model.metadata.fetch("qwen4exp.ple.#{k}") }
       depth = @multipliers.size-1
@@ -1129,6 +1139,11 @@ module Citron
       @main&.close
       raise
     end
+
+    # The n-gram table next to a first shard: its -00002-of-00002 file.
+    def self.ngram_path(path) = path.sub(/-00001-of-00002\.gguf\z/, '-00002-of-00002.gguf')
+
+    def vocab_size = @embedding.dims.last
 
     def checkpoint = @history.dup
     def restore(history) = @history.replace(history)
