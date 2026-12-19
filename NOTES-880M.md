@@ -224,3 +224,19 @@
 
 - `rake test` needs minitest 5 (minitest 6 removed `stub`); it is not installed system-wide here.
   This session used an unpacked copy via `RUBYLIB`.
+
+## Long-prompt references and the batch plan (2026-12-19)
+
+- On the rebuild over upstream `ad5f81d`, `check-880m --model swift rfc` differed from its reference at the very
+  first token: the reference starts `1. **Multiplexing.**`, the new build `**1. Multiplexing (Sections 2, 5, …`.
+  The other 15 references (base, base `--exact`, Swift ord/dflash/code, SC117) matched.
+- Cause: the first token of the 49K RFC prompt is a near-tie for Swift, and it flips with the prefill batch plan
+  (prompt split into batches of different widths, so different floating-point accumulation). The old reference
+  was saved by the previous port, whose pacer chose `1x256 63x768 1x512 1x128 1x18` for Swift. The new build
+  paces over upstream's widths (2048/1024/512/256/128; there is no 768 slot) and runs
+  `2x256 23x2048 1x1024 1x512 1x128 1x18`.
+- Proof: with the same plan (`CITRON_MAX_PREFILL_BATCH=256`, `192x256 1x128 1x18`) the old and new builds are
+  byte-identical (`**1.`), and the new build's uncapped output equals its capped one. Not caused by upstream's
+  overlapping-temporaries fix (b88ec9e).
+- `test/reference-880m/swift/rfc.txt` was re-saved from the new build's uncapped output; it now corresponds to the
+  upstream width plan. `check-880m` prints each test's batch plan so a future mismatch can be told apart.
