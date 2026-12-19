@@ -1,0 +1,30 @@
+Here's a complete solution with the parser, custom exceptions, and minitest suite.
+
+### Implementation
+
+```ruby
+# http_parser.rb
+
+class HttpParseError < StandardError; end
+class MalformedRequestLineError < HttpParseError; end
+class MalformedHeaderError < HttpParseError; end
+
+module HttpParser
+  # Parses an HTTP/1.1 request (request line + headers) from a String.
+  #
+  # @param raw [String] The raw HTTP message
+  # @return [Hash] { method:, path:, version:, headers: { name => value } }
+  def self.parse(raw)
+    raise ArgumentError, "Input must be a String" unless raw.is_a?(String)
+
+    # Split headers from body on the first blank line (CRLF CRLF or LF LF)
+    parts = raw.split(/\r?\n\r?\n/, 2)
+    header_section = parts[0] || ""
+
+    lines = header_section.split(/\r?\n/)
+    raise MalformedRequestLineError, "Empty request" if lines.empty?
+
+    request_line = lines.shift.strip
+    method, path, version = parse_request_line(request_line)
+
+    headers

@@ -1,0 +1,24 @@
+Here's a robust Ruby implementation for parsing HTTP/1.1 requests with proper error handling and folded header support:
+
+```ruby
+require 'minitest/autorun'
+
+class HTTPRequestParseError < StandardError; end
+
+module HTTPRequestParser
+  # Parses an HTTP/1.1 request line and headers from a String.
+  # Returns a Hash with :method, :path, :version, and :headers keys.
+  # Headers are normalized to lowercase keys. Folded headers (obs-fold) are supported.
+  def self.parse(input)
+    raise HTTPRequestParseError, "Input must be a String" unless input.is_a?(String)
+    raise HTTPRequestParseError, "Input cannot be empty" if input.strip.empty?
+
+    # Split into request line and header section
+    parts = input.split("\r\n\r\n", 2)
+    raise HTTPRequestParseError, "Missing header terminator (CRLF CRLF)" if parts.size < 2
+
+    request_line, header_section = parts
+    raise HTTPRequestParseError, "Empty request line" if request_line.strip.empty?
+
+    # Parse request line: METHOD SP REQUEST-TARGET SP HTTP-VERSION
+    request_tokens =

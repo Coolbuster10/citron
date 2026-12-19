@@ -1,0 +1,83 @@
+#!/usr/bin/env ruby
+# Temperature-0 output checks for the Radeon 880M path (BENCHMARKS-880M.md):
+#
+#   diagnostics/check-880m --models-dir DIR --rfc rfc9113.txt [--model base|swift|sc117] [--exact] [--save] [TEST ...]
+#
+# TEST is ord (summary prompt, 256 tokens), dflash (summary prompt with the DFlash2
+# drafter, 512), code (examples/code-prompt.txt, 256) or rfc (RFC 9113 summary prompt,
+# 49K tokens, no prefill cap, 32); default all. Each output is compared with
+# test/reference-880m/MODEL/TEST.txt, or with MODEL/exact/ under --exact, which runs
+# CITRON_TUNE=exact (upstream kernel shapes; base/exact is upstream-identical output).
+# --save replaces the references after an intended change. Stop the server first.
+#
+# Each result line ends with the batch plan the prompt was prefilled with. Long-prompt
+# references (rfc) can legitimately change at a near-tie token when the batch plan
+# changes (other widths, other floating-point accumulation): rerun both builds with the
+# same plan (e.g. CITRON_MAX_PREFILL_BATCH=256) before treating a mismatch as a bug, and
+# see NOTES-880M.md ("Long-prompt references and the batch plan").
+require 'optparse'
+require 'fileutils'
+
+root = File.expand_path('..', __dir__)
+options = {}
+OptionParser.new do |o|
+  o.on('--models-dir DIR') { |v| options[:dir] = v }
+  o.on('--rfc FILE', 'rfc9113.txt (www.rfc-editor.org/rfc/rfc9113.txt)') { |v| options[:rfc] = v }
+  o.on('--exact') { options[:exact] = true }
+  o.on('--save') { options[:save] = true }
+  o.on('--model NAME', %w[base swift sc117]) { |v| options[:model] = v }
+end.parse!
+abort 'missing --models-dir' unless options[:dir]
+# Outputs only: state the power profile, but do not require one.
+puts "power profile: #{File.exist?('/sys/firmware/acpi/platform_profile') ? File.read('/sys/firmware/acpi/platform_profile').strip : 'unknown'}"
+model_name = options.fetch(:model, 'base')
+model = File.join(options[:dir], {'base' => 'Qwen4-GSQ/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf',
+                                  'swift' => 'Swift-Qwen4-GSQ/Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf',
+                                  'sc117' => 'SC117-Qwen4-GSQ-abliterated/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf'}.fetch(model_name))
+draft = File.join(options[:dir], 'DFlash/Qwen4-35B-A3B-DFlash2-Q8_0.gguf')
+summary = File.join(root, 'examples/summary-prompt.txt')
+tests = {
+  'ord' => ['ordinary', summary, 32768, 256],
+  'dflash' => ['dflash', summary, 32768, 512, '--draft', draft],
+  'code' => ['ordinary', File.join(root, 'examples/code-prompt.txt'), 32768, 256],
+  'rfc' => ['ordinary', :rfc, 65536, 32]
+}
+selected = ARGV.empty? ? tests.keys : ARGV
+abort "unknown test #{(selected - tests.keys).join(', ')}" unless (selected - tests.keys).empty?
+references = File.join(root, 'test/reference-880m', model_name, options[:exact] ? 'exact' : '')
+FileUtils.mkdir_p(references) if options[:save]
+env = {'CITRON_ANY_GPU' => '1', 'CITRON_TUNE' => options[:exact] ? 'exact' : ''}
+env['CITRON_MAX_PREFILL_BATCH'] = nil
+failed = false
+selected.each do |name|
+  mode, prompt, context, limit, *extra = tests.fetch(name)
+  if prompt == :rfc
+    abort 'rfc needs --rfc rfc9113.txt' unless options[:rfc]
+    prompt = File.join(root, 'build/iterate/check-880m-rfc.prompt')
+    FileUtils.mkdir_p(File.dirname(prompt))
+    File.binwrite(prompt, IO.popen(['ruby', File.join(root, 'examples/rfc-summary-prompt'), options[:rfc]], &:read))
+  end
+  label = "check-880m-#{model_name}-#{options[:exact] ? 'exact-' : ''}#{name}"
+  ok = system(env, File.join(root, 'bin/citron-bench'), mode, '--model', model, *extra, '--prompt', prompt,
+              '--context-size', context.to_s, '--temperature', '0', '--limit', limit.to_s, '--label', label,
+              out: File::NULL, err: File::NULL)
+  output = File.join(root, 'build/iterate', "#{label}.txt")
+  reference = File.join(references, "#{name}.txt")
+  log = File.join(root, 'build/iterate', "#{label}.log")
+  text = File.exist?(log) ? File.read(log) : ''
+  plan = text[/^prompt batches (.+)$/, 1] || text[/^prefill \d+ tokens at batch (\d+)/, 1]&.then { |w| "batch #{w}" }
+  batches = plan ? " [batches #{plan}]" : ''
+  if !ok
+    puts "#{name}: benchmark failed (build/iterate/#{label}.log)"
+    failed = true
+  elsif options[:save]
+    FileUtils.cp(output, reference)
+    puts "#{name}: saved #{reference.delete_prefix(root+'/')}#{batches}"
+  elsif File.exist?(reference) && FileUtils.compare_file(output, reference)
+    puts "#{name}: same as #{reference.delete_prefix(root+'/')}#{batches}"
+  else
+    puts "#{name}: DIFFERENT from #{reference.delete_prefix(root+'/')} (build/iterate/#{label}.txt)#{batches}"
+    failed = true
+  end
+end
+exit(failed ? 1 : 0)

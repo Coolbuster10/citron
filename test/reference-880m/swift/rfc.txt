@@ -1,0 +1,1 @@
+1. **Multiplexing.** Each request/response exchange gets its own stream — an independent, bidirectional sequence of frames — and either endpoint interleaves frames from
