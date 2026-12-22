@@ -593,4 +593,24 @@ class ServerTest < Minitest::Test
     call = chat.parse_call("<function=f>\n<parameter=q>\n  indented\n  lines\n</parameter>\n</function>")
     assert_equal "  indented\n  lines", JSON.parse(call.dig(:function, :arguments))['q']
   end
+
+  def test_silent_streams_get_keepalive_comments_until_closed
+    out = StringIO.new
+    client = Citron::Server::StreamSocket.new(out)
+    client.write("data: 1\n\n")
+    sleep 2.3
+    client.write("data: 2\n\n")
+    client.close
+    sleep 1.2
+    assert_equal "data: 1\n\n: keepalive\n\n: keepalive\n\ndata: 2\n\n", out.string
+  end
+
+  def test_a_failed_keepalive_cancels_the_next_write
+    broken = Object.new
+    def broken.write(_) = raise(Errno::EPIPE)
+    client = Citron::Server::StreamSocket.new(broken)
+    sleep 1.2
+    assert_raises(Citron::PromptCache::Cancelled) { client.write("data: 1\n\n") }
+    client.close
+  end
 end

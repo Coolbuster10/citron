@@ -1,5 +1,6 @@
 #include "bindings.h"
 #include "compute.h"
+#include <ruby/thread.h>
 
 typedef struct Context {
     Compute *gpu;
@@ -141,6 +142,38 @@ static VALUE r_job_stats(VALUE self) {
 }
 
 // An optional last argument submits one job per group (prompt batches).
+/* GPU submissions wait for the device without touching Ruby, so they release
+ * the GVL: other threads, such as the server's stream keepalive, keep running
+ * through a long prefill. Arguments are converted (and may raise) before. */
+typedef struct {
+    Compute *c, **items, *owner;
+    unsigned count;
+    int kind, head, restore, checkpoint, jobs, status;
+    uint32_t mode;
+} Submission;
+
+enum { SUBMIT_RUN, SUBMIT_FINISH, SUBMIT_DRAFT, SUBMIT_UPLOAD, SUBMIT_CHAIN, SUBMIT_TARGET };
+
+static void *submit_body(void *data) {
+    Submission *s = data;
+    switch (s->kind) {
+    case SUBMIT_RUN: s->status = citron_run(s->c); break;
+    case SUBMIT_FINISH: s->status = citron_finish(s->c); break;
+    case SUBMIT_DRAFT: s->status = citron_run_draft(s->c, s->mode); break;
+    case SUBMIT_UPLOAD: s->status = citron_upload_region(s->c, s->owner, s->mode); break;
+    case SUBMIT_CHAIN: s->status = citron_run_chain(s->items, s->count, (int)s->mode, s->jobs); break;
+    case SUBMIT_TARGET:
+        s->status = citron_run_target(s->items, s->count, s->head, s->mode, s->restore, s->checkpoint, s->jobs);
+        break;
+    }
+    return NULL;
+}
+
+static VALUE submit(Submission *s) {
+    rb_thread_call_without_gvl(submit_body, s, NULL, NULL);
+    return INT2NUM(s->status);
+}
+
 static VALUE run_chain(int argc, VALUE *argv, VALUE self) {
     VALUE array, count, mode, separate;
     rb_scan_args(argc, argv, "31", &array, &count, &mode, &separate);
@@ -148,9 +181,10 @@ static VALUE run_chain(int argc, VALUE *argv, VALUE self) {
     VALUE storage;
     Compute **items = RB_ALLOCV_N(Compute *, storage, n);
     chain(array, items, n);
-    int status = citron_run_chain(items, n, NUM2INT(mode), job_mode(separate));
+    Submission s = {.kind = SUBMIT_CHAIN, .items = items, .count = n, .mode = (uint32_t)NUM2INT(mode), .jobs = job_mode(separate)};
+    VALUE status = submit(&s);
     RB_ALLOCV_END(storage);
-    return INT2NUM(status);
+    return status;
 }
 
 static VALUE run_target(int argc, VALUE *argv, VALUE self) {
@@ -160,9 +194,11 @@ static VALUE run_target(int argc, VALUE *argv, VALUE self) {
     VALUE storage;
     Compute **items = RB_ALLOCV_N(Compute *, storage, n);
     chain(array, items, n);
-    int status = citron_run_target(items, n, NUM2INT(head), NUM2UINT(mode), NUM2INT(restore), NUM2INT(checkpoint), job_mode(separate));
+    Submission s = {.kind = SUBMIT_TARGET, .items = items, .count = n, .head = NUM2INT(head), .mode = NUM2UINT(mode),
+                    .restore = NUM2INT(restore), .checkpoint = NUM2INT(checkpoint), .jobs = job_mode(separate)};
+    VALUE status = submit(&s);
     RB_ALLOCV_END(storage);
-    return INT2NUM(status);
+    return status;
 }
 
 static VALUE r_workspace_masks(VALUE self, VALUE ctx, VALUE private_mask, VALUE shared_mask) {
@@ -186,19 +222,23 @@ static VALUE r_host_table_offset(VALUE self, VALUE ctx) {
 }
 
 static VALUE r_upload_region(VALUE self, VALUE ctx, VALUE owner, VALUE offset) {
-    return INT2NUM(citron_upload_region(gpu(ctx), gpu(owner), NUM2UINT(offset)));
+    Submission s = {.kind = SUBMIT_UPLOAD, .c = gpu(ctx), .owner = gpu(owner), .mode = NUM2UINT(offset)};
+    return submit(&s);
 }
 
 static VALUE r_upload(VALUE self, VALUE ctx) {
-    return INT2NUM(citron_upload(gpu(ctx)));
+    Submission s = {.kind = SUBMIT_UPLOAD, .c = gpu(ctx)};
+    return submit(&s);
 }
 
 static VALUE r_finish(VALUE self, VALUE ctx) {
-    return INT2NUM(citron_finish(gpu(ctx)));
+    Submission s = {.kind = SUBMIT_FINISH, .c = gpu(ctx)};
+    return submit(&s);
 }
 
 static VALUE r_run(VALUE self, VALUE ctx) {
-    return INT2NUM(citron_run(gpu(ctx)));
+    Submission s = {.kind = SUBMIT_RUN, .c = gpu(ctx)};
+    return submit(&s);
 }
 
 static VALUE r_begin_prompt(VALUE self, VALUE ctx) {
@@ -210,7 +250,8 @@ static VALUE r_begin_extra(VALUE self, VALUE ctx, VALUE mode) {
 }
 
 static VALUE r_run_draft(VALUE self, VALUE ctx, VALUE mode) {
-    return INT2NUM(citron_run_draft(gpu(ctx), NUM2UINT(mode)));
+    Submission s = {.kind = SUBMIT_DRAFT, .c = gpu(ctx), .mode = NUM2UINT(mode)};
+    return submit(&s);
 }
 
 static VALUE r_input(VALUE self, VALUE ctx, VALUE offset, VALUE bytes) {
