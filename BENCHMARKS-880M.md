@@ -1,6 +1,6 @@
 # Benchmarks on the Radeon 880M (Vivobook S14)
 
-Ryzen AI 9 365, Radeon 880M (gfx1150, 12 CUs), 30.5 GiB LPDDR5X-7500, kernel 7.3, Mesa RADV.
+Ryzen AI 9 365, Radeon 880M (gfx1150, 12 CUs), 30.5 GiB LPDDR5X-7500, kernel 7.3 (7.4 from 2026-12-22), Mesa RADV.
 **Power profile: "balanced"** for every run in this file unless a section says otherwise (`/sys/firmware/acpi/platform_profile`).
 Since 2026-12-14 `bin/citron-bench` and `diagnostics/sweep-tuning` write the profile as the first line of
 each run and refuse to run in any other profile (`lib/citron/power_profile.rb`); `diagnostics/check-880m`
@@ -399,3 +399,29 @@ script, whose window was wrong in that run:
 Recovery (server): a simulated device loss is retried (200); invalid GPU output after tokens were streamed ends
 the stream with an error event and `[DONE]` (non-streaming: HTTP 500), the same in the old build; a real ring
 reset (`CITRON_DEBUG_LOSE_DEVICE=real`) is rebuilt in 14.7 s and retried.
+
+## 2026-12-22 — kernel 7.4.0-1-cachyos
+
+Same build as the previous section (`f643b79`, no rebuild), kernel 7.4.0-1-cachyos (was 7.3.9-2-cachyos), Mesa
+RADV, models on ntfs3, plugged in, laptop on its stand throughout. Three runs per test, one after another per round
+(ord, dflash, rfc, math), ord without `--profile decode`. Math: the goal-0b math request on a fresh server per run
+(`llm`-style as above, with the drafter), after a short warm-up request. Temperatures 58–69 °C (balanced), 47–64 °C
+(performance). Change = mean of today's runs vs mean of the 7.3.9 runs (new build, previous section); spread =
+lowest–highest of the three runs.
+
+| Test | 7.3.9 | 7.4.0 runs | 7.4.0 mean (spread) | Change |
+|---|---|---|---:|---:|
+| ord decode, balanced, tok/s | 33.80 / 33.54 | 33.17 / 33.80 / 33.78 | 33.58 (±1.0%) | −0.4% |
+| dflash, balanced, tok/s | 63.30 / 60.58 | 61.31 / 61.22 / 62.47 | 61.67 (±1.0%) | −0.6% |
+| server math t=0, drafter, balanced, tok/s | 71.28 (one run, after prose) | 73.27 / 72.94 / 73.17 | 73.13 (±0.2%) | +2.6% |
+| rfc prefill, 49,299 tokens, no cap, balanced, tok/s | 475.7 / 463.8 | 510.7 / 508.9 / 496.9 | 505.5 (±1.4%) | **+7.6%** |
+| rfc prefill, performance, tok/s | 500.4 / 490.8 | 491.1 / 506.1 / 495.2 | 497.5 (±1.5%) | +0.4% |
+| rfc batch plan | 2x256 23x2048 1x1024 1x512 1x128 1x18 | same | | |
+
+Every output equals `test/reference-880m/base`; the three math answers are identical. Decode and DFlash2 are
+unchanged within noise. Balanced prefill is ~7.6% faster on 7.4 (the slowest run beats 7.3.9's best) and now
+matches performance: on 7.3.9 performance gave prefill +5% over balanced, on 7.4 nothing (−1.6%, within spread).
+
+check-880m (balanced, 7.4): base, Swift and SC117, all four tests each, equal their references (12/12), every rfc
+run with the plan above. The RFC text for `--rfc` was recovered from the saved `build/iterate/check-880m-rfc.prompt`
+(it regenerates that prompt byte for byte).
