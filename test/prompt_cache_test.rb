@@ -104,22 +104,25 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
-  def test_cached_wide_tails_cover_aligned_remainders_without_changing_short_schedules
+  def test_cached_tails_split_any_remainder_independently_of_the_first_prompt
     graph = Citron::Qwen4PromptGraph
-    [16,511,1024,4095].each do |first|
-      modes = graph.tail_modes(4096,first,cached:true)
+    [4096,768,512].each do |batch|
+      modes = graph.tail_modes(batch,nil,cached:true)
+      [0,16,511,1024,4095].each do |first|
+        assert_equal modes, graph.tail_modes(batch,first,cached:true)
+        assert_equal modes, graph.tail_modes(batch,first,cached:true,ladder:true)
+      end
       widths, slots = modes.transpose
       assert_equal widths.uniq.sort.reverse, widths
       assert_equal slots.uniq, slots
-      short = graph.tail_modes(4096,first).select { |w,_| w < 128 }
-      assert_equal short, modes.select { |w,_| w < 128 }
-      (0...4096).step(128) do |n|
-        assert_equal 0, widths.take_while { |w| w >= 128 }.reduce(n) { |left,w| left % w }
+      assert slots.all? { |slot| slot.between?(2,32) }
+      assert_empty slots & [Citron::Compute::SAVE_STATE,Citron::Compute::LOAD_STATE]
+      # Largest first, each at most once, leaves at most one token for the
+      # one-row schedule.
+      (0...batch).each do |n|
+        assert_operator widths.reduce(n) { |left,w| left >= w ? left-w : left }, :<=, 1
       end
-      assert_empty [2048,1024,512,256,128] - widths
     end
-    refute_includes graph.tail_modes(4096,511).map(&:first), 2048
-    assert_equal graph.tail_modes(512,511), graph.tail_modes(512,511,cached:true)
   end
 
   # Checkpoints thin out with distance from the tail. The kept set stays valid

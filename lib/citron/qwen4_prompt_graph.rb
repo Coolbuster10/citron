@@ -81,12 +81,19 @@ module Citron
     # Widths of the reusable full-size schedules in slots 25-30.
     SLOTS = ->(batch) { [[batch-128,25],[1024,26],[256,27],[2048,28],[512,29],[128,30]] }
 
-    # Record a full-size matrix schedule for the aligned part of a known
-    # remainder. The final short schedule consumes real tokens only.
+    # A cached graph serves every prompt of a server, so its tails are the powers
+    # of two below the batch: any remainder takes each at most once, and none is
+    # fitted to the first request. Values are command slots (modes).
+    CACHED_TAILS = [[2048,28],[1024,26],[512,29],[256,27],[128,30],[64,25],[32,14],[16,20],[8,21],[4,31],[2,32]].freeze
+
+    # Tail schedules of the widths below the batch. One-shot generation knows its
+    # prompt: record a full-size matrix schedule for the aligned part of its
+    # remainder; the final short schedule consumes real tokens only.
     # ladder: record every slot narrower than the batch, whatever the prompt, so
     # PrefillPacer can keep each GPU job short (integrated GPUs share the GPU
     # with the desktop compositor).
     def self.tail_modes(batch, tokens=nil, cached:false, ladder:false)
+      return CACHED_TAILS.select { |width,_| width < batch } if cached
       bulk = tokens ? (tokens%batch)/128*128 : (batch >= 1024 ? 512 : 0)
       short = tokens ? tokens%batch%32 : 0
       modes = [[bulk,20],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
@@ -94,12 +101,9 @@ module Citron
         modes.concat(SLOTS.(batch).select { |width,_| width>1 && width<batch })
       else
         return modes unless batch == 4096 && tokens
-        # A cached graph outlives its first prompt. Keep the largest aligned
-        # remainder and progressively smaller tiles to avoid repeated 32-row runs.
+        # Keep the largest aligned remainder and progressively smaller tiles to
+        # avoid repeated 32-row runs.
         modes.concat(SLOTS.(batch).first(3))
-        # Keep every aligned remainder on matrix kernels, without changing the
-        # short schedules or recording extra commands for one-shot generation.
-        modes.concat(SLOTS.(batch).last(3)) if cached
       end
       modes.uniq(&:first).sort_by { |width,_| -width }
     end

@@ -6,7 +6,7 @@
 #include <string.h>
 
 #define MAX_TIMESTAMPS 8192
-#define EXTRA_COMMANDS 29  /* modes 2..30, including wide prompt tails */
+#define EXTRA_COMMANDS 31  /* modes 2..32, including wide prompt tails */
 
 typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
 

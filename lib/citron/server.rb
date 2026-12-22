@@ -87,13 +87,60 @@ module Citron
       end
     end
 
-    # A client socket whose write errors cancel the generation.
-    ClientSocket = Struct.new(:socket) do
+    # A streamed response's client socket. Write errors cancel the generation. A
+    # keepalive thread writes an SSE comment (clients ignore comments) after a
+    # second without a byte, so clients that drop silent streams keep this one
+    # while the model loads or a long prompt fills; GPU waits release the GVL.
+    class StreamSocket
+      KEEPALIVE = 1.0
+
+      def initialize(socket)
+        @socket, @lock, @last = socket, Mutex.new, clock
+        @closed = @broken = false
+        @thread = Thread.new { keepalive }
+      end
+
       def write(data)
-        socket.write(data)
+        @lock.synchronize do
+          raise PromptCache::Cancelled if @broken
+          @socket.write(data)
+          @last = clock
+        end
       rescue Errno::EPIPE, Errno::ECONNRESET, IOError
+        @broken = true
         raise PromptCache::Cancelled
       end
+
+      # Stops the keepalive; call before the response ends.
+      def close
+        @lock.synchronize { @closed = true }
+        @thread.wakeup if @thread.alive?
+        @thread.join
+      rescue ThreadError
+        @thread.join
+      end
+
+      private
+
+      def keepalive
+        loop do
+          wait = @lock.synchronize do
+            return if @closed || @broken
+            left = @last + KEEPALIVE - clock
+            if left <= 0
+              @socket.write(": keepalive\n\n")
+              @last = clock
+              left = KEEPALIVE
+            end
+            left
+          end
+          sleep wait
+        end
+      rescue StandardError
+        @broken = true   # the next write cancels the generation
+      end
+
+      def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     end
 
     UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.expand_path("../../#{p}", __dir__) }.freeze
@@ -406,7 +453,8 @@ module Citron
       res['Cache-Control'] = 'no-cache'
       res.chunked = true
       res.body = proc do |socket|
-        events = Anthropic::Stream.new(ClientSocket.new(socket), id, model.name, prompt_tokens, omit_thinking: omit_thinking)
+        client = StreamSocket.new(socket)
+        events = Anthropic::Stream.new(client, id, model.name, prompt_tokens, omit_thinking: omit_thinking)
         reason, usage, = generate.call { |field, value| events.emit(field, value) }
         events.finish(reason, usage)
       rescue PromptCache::Cancelled
@@ -417,6 +465,8 @@ module Citron
           events&.error(failure_message(e))
         rescue PromptCache::Cancelled
         end
+      ensure
+        client&.close
       end
     end
 
@@ -433,11 +483,8 @@ module Citron
       res['Cache-Control'] = 'no-cache'
       res.chunked = true
       res.body = proc do |socket|
-        write = lambda do |data|
-          socket.write(data)
-        rescue Errno::EPIPE, Errno::ECONNRESET, IOError
-          raise PromptCache::Cancelled
-        end
+        client = StreamSocket.new(socket)
+        write = client.method(:write)
         send_event = ->(obj) { write.call("data: #{JSON.generate(obj)}\n\n") }
         chunk = lambda do |field, value, finish, stats = nil|
           choice = chat ? {delta: field ? {field=>value} : {}} : {text: value || ''}
@@ -468,6 +515,8 @@ module Citron
         write.call("data: [DONE]\n\n")
       rescue PromptCache::Cancelled
         # The client closed the stream.
+      ensure
+        client&.close
       end
     end
 
