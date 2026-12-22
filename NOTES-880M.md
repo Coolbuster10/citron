@@ -281,3 +281,39 @@ penalty history as 248056. The notes below describe the dropped implementation.
   effort aliases, tool calls from the reasoning, http(s) image URLs.
 - Outputs: every 880M reference reproduced except Swift's 49K RFC answer (see "Long-prompt references and the
   batch plan"). Speeds equal or slightly above the previous port; BENCHMARKS-880M.md has the comparison.
+
+## Block prefill vs token-by-token prefill (2026-12-22)
+
+Checked while porting upstream `f1b739e` (server remainders in powers of two), because short chat answers
+changed wording after a few tokens. Harmless and upstream's design, not a bug.
+
+- Measured: next-token logits of the full vocabulary (verifier head, `Qwen4Verifier#audit_logits`) after
+  the same real-text prompt (12 slices of RFC 9113, 40–511 tokens) was prefilled three ways: A = the server's
+  tail schedules (powers of two), B = 32-row steps then single tokens (the server before the port), C = token
+  by token. Logits were turned into log-probabilities (removes any constant offset).
+- Result, identical with `CITRON_TUNE=exact` (so not the 880M settings):
+
+  | vs token by token | mean \|Δ log p\| over C's top 20 | mean KL(C‖X) | top-1 agrees | max \|Δ log p\| |
+  |---|---:|---:|---:|---:|
+  | A, powers of two | 0.49 | 0.052 nats | 9/12 | 5.2 |
+  | B, 32-row steps | 0.51 | 0.076 nats | 9/12 | 5.2 |
+  | A vs B | 0.50 | 0.097 nats | 11/12 | 4.5 |
+  | C, run again | 0 | 0 | 12/12 | 0 |
+
+  Every plan is deterministic; any two plans differ by about the same amount. (A first look reported "mean
+  1.8 / max 4.3": that was the largest raw-logit difference over all 248,320 entries per prompt, without
+  offset removal, averaged over prompt lengths, and not comparable to these numbers.)
+- Where it starts (recurrent states and K/V caches after prefill, relative L2 vs C, 128-token prompt): layer
+  0's DeltaNet state differs by 5.9e-4 for A (one 128-row block) and 9e-8 for B; by layer 3 both are at
+  ~1e-2, by layer 12 ~5e-2. The 32-row schedule uses per-row FP32 kernels like decode (`tile_prompt`, the
+  sequential `qwen4_delta_prompt`, `qwen4_expert_prompt`); schedules of 128 rows and more switch at layer 0's
+  first matrix operations to the matrix-core kernels with FP16 operands (`*_wmma`), the int8-dot mixer-down and
+  the chunked DeltaNet scan (`qwen4_delta_wave`). That first difference is FP16 rounding size (2^-11 ≈ 4.9e-4).
+- Why it grows: 40 layers of recurrent state, K/V caches re-quantized to 8 bits, and discrete choices (8 of
+  256 experts per token, the sparse indexer's top-k) turn small differences into different selections; B's
+  1e-7 at layer 0 reaches 7e-3 by layer 2 the same way.
+- Upstream: the same kernels and selection rules (this branch changes only `tile_matvec`'s lane count, whose
+  default is upstream's), so upstream prefill output depends on the batch widths in the same way. The size is
+  comparable to Citron vs llama.cpp under teacher forcing (top-1 59–62/64, see BENCHMARKS-880M.md).
+- Consequence: temperature-0 output can change wherever a prompt is split differently (batch plan, server tail
+  widths, cache reuse boundaries); check-880m's one-shot plans are unaffected by the port.

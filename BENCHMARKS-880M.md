@@ -425,3 +425,32 @@ matches performance: on 7.3.9 performance gave prefill +5% over balanced, on 7.4
 check-880m (balanced, 7.4): base, Swift and SC117, all four tests each, equal their references (12/12), every rfc
 run with the plan above. The RFC text for `--rfc` was recovered from the saved `build/iterate/check-880m-rfc.prompt`
 (it regenerates that prompt byte for byte).
+
+## 2026-12-22 — upstream ports: keepalive and power-of-two server tails
+
+Before: `24d4cab`. After: `a06d428` (merge of hand ports of upstream `4dd3d65` and `f1b739e`). Kernel 7.4.0,
+balanced, plugged in, laptop on its stand. Server as the `llm` launcher starts it but with a 64K context
+(`--cache-size 2048 --cache-sessions 2`, drafter, `CITRON_DFLASH2_CONFIDENCE=0.25`): first request the 49K RFC
+prompt streamed through `/v1/completions` (model load included), then nine short chat prompts
+(`cache_prompt: false`, reasoning off; server `timings.prompt_ms`). CLI decode and DFlash2: summary prompt,
+three runs each.
+
+| Measurement | Before | After | Change |
+|---|---|---|---|
+| Streamed 49K prompt, longest gap without a byte | 107 / 114 / 116 s | 1.60 / 1.60 s | keepalive comment every second |
+| Streamed 49K prompt, server prefill, tok/s | 487.3 / 493.5 / 497.0 (mean 492.6) | 503.1 / 492.4 (mean 497.8) | +1%, within spread |
+| Short prompts ~20 tokens (28–31), mean prefill | 565 ms (445–793) | 397 ms (358–439) | −30% |
+| Short prompts ~50 tokens (47–49), mean prefill | 689 ms (642–718) | 505 ms (429–579) | −27% |
+| Short prompts ~200 tokens (189–260), mean prefill | 1056 ms (829–1381) | 867 ms (813–965) | −18% |
+| 28-token prompt (worst case before) | 760 / 793 ms | 375 / 358 ms | −52% |
+| Decode, tok/s | 32.92 / 33.34 / 33.26 (mean 33.17) | 33.57 / 33.65 / 33.11 (mean 33.44) | +0.8% |
+| DFlash2, tok/s | 58.47 / 61.13 / 61.44 (mean 60.35) | 61.26 / 61.90 / 61.26 (mean 61.47) | +1.8% |
+
+The 49K stream's text and every decode and DFlash2 output equal the references; `check-880m` passes 12/12
+(base, Swift, SC117, all four tests) after the merge. Five of the nine short chat answers are worded
+differently after a few tokens, the same in two after-runs: the prompt is split into other widths (see
+NOTES-880M.md, "Block prefill vs token-by-token prefill").
+
+Upstream `bdc717e` (packed Q8 mixer-down for prompt tails up to 2048 rows) was ported and tested, then left
+out: on the 49K prefill, alternating runs, 490.4 / 493.4 / 515.1 tok/s without it (mean 499.6) and 502.7 /
+503.9 / 495.9 with it (mean 500.8), +0.2%, below the 2% bar (outputs equal to the reference both ways).

@@ -1,12 +1,17 @@
 # Citron on Ryzen AI 300 integrated GPUs
 
+> **Upstream has been renamed:** Citron is now [Citri](https://github.com/kazuho/citri), and kazuho/citron
+> became its Qwen4/RX 7900 XTX engine. This port is based on upstream commit `ad5f81d`, before the rename, and
+> includes hand-ported versions of two later upstream commits: `4dd3d65` (server streams kept alive while the
+> model loads or a prompt fills) and `f1b739e` (server prompt remainders split into powers of two).
+
 This branch runs [Citron](https://github.com/kazuho/citron) (Kazuho Oku's Ruby + Vulkan inference engine
 for Qwen4-35B-A3B) on the Radeon 880M/890M integrated GPUs of AMD Ryzen AI 300 laptops. All credit for the
 engine, its kernels and DFlash2 goes to the upstream project; this branch adds what a 12-CU iGPU sharing
 LPDDR5X with the CPU needs, plus a few server features. It is rebuilt on upstream commit `ad5f81d`
 (December 2026): where upstream now has a feature (images, message tokenization), upstream's version is used.
 
-Tested on one machine: an ASUS Vivobook S14 (Ryzen AI 9 365, Radeon 880M, 32 GB LPDDR5X-7500), Linux 7.3,
+Tested on one machine: an ASUS Vivobook S14 (Ryzen AI 9 365, Radeon 880M, 32 GB LPDDR5X-7500), Linux 7.4,
 Mesa RADV. **Discrete GPUs, including the RX 7900 XTX that upstream targets, are untested on this
 branch**: their GPU-specific behaviour is meant to stay upstream's (see "What changes on which GPU").
 
@@ -146,11 +151,13 @@ support. Without a projector, image parts become a short note to the model inste
 ## What changes on which GPU
 
 - **All GPUs**: device-loss recovery, the server features and n-gram prefetch.
-- **Discrete GPUs**: upstream's prompt schedules (tail widths in slots 25–30), prefill loop and single
-  submissions, unchanged.
+- **Discrete GPUs**: upstream's prompt schedules, prefill loop and single submissions, unchanged. Server
+  (cached) graphs record the powers of two from 2048 down to 2 rows below the batch (upstream `f1b739e`);
+  one-shot generation fits its tails to its prompt.
 - **Integrated GPUs** (Vulkan device type, probed before any context exists): the compute-only queue
-  (`CITRON_QUEUE=graphics` to opt out), every upstream tail width (slots 25–30: batch−128, 2048, 1024, 512,
-  256, 128) recorded below the batch, segmented prompt schedules, jobs of at most `CITRON_MAX_JOB_MS`, and
+  (`CITRON_QUEUE=graphics` to opt out), every tail width below the batch recorded (one-shot generation:
+  upstream's slots 25–30, batch−128, 2048, 1024, 512, 256, 128, plus its prompt-fitted tails; server graphs:
+  the powers of two from 2048 down to 2), segmented prompt schedules, jobs of at most `CITRON_MAX_JOB_MS`, and
   the prefill pacer choosing among those widths. The largest
   token-parallel dispatches are split into 512-token pieces on the 880M (bit-identical).
 - **Radeon 880M/890M** (`lib/citron/tuning.rb`): 256-token DeltaNet prefill scans, bit-identical to
@@ -178,15 +185,19 @@ support. Without a projector, image parts become a short note to the model inste
 
 ## Benchmarks
 
-Radeon 880M, balanced power profile, Qwen4-35B-A3B GSQ-RCO-IQ3_XXS, temperature 0 unless noted, measured on
-2026-12-19 on the `ad5f81d` rebuild. Details, the performance profile and methods in
+Radeon 880M, balanced power profile, Qwen4-35B-A3B GSQ-RCO-IQ3_XXS, temperature 0 unless noted, on the
+`ad5f81d` rebuild: kernel 7.4 rows measured on 2026-12-22 (three runs each, plugged in), the rest on 2026-12-19
+(kernel 7.3). Details, the performance profile and methods in
 [BENCHMARKS-880M.md](BENCHMARKS-880M.md), design notes in [NOTES-880M.md](NOTES-880M.md).
 
 | Test | APU port before this work | This branch |
 |---|---:|---:|
-| Decode, summary prompt (256 tokens) | 31.2 tok/s | 33.5–33.8 tok/s (same output as upstream) |
-| DFlash2 decode, summary prompt | 54.1 tok/s | 60.6–63.3 tok/s |
-| Prefill, 49K-token RFC prompt, no batch cap | GPU reset (257 tok/s with a 256 cap) | 464–476 tok/s (491–500 in the performance profile) |
+| Decode, summary prompt (256 tokens), kernel 7.4 | 31.2 tok/s | 33.1–33.8 tok/s (same output as upstream) |
+| DFlash2 decode, summary prompt, kernel 7.4 | 54.1 tok/s | 61.2–62.5 tok/s |
+| Prefill, 49K-token RFC prompt, no batch cap, kernel 7.4 | GPU reset (257 tok/s with a 256 cap) | 497–511 tok/s (491–506 in the performance profile) |
+| Server, math at temperature 0, drafter, kernel 7.4 | 66.9 tok/s | 72.9–73.3 tok/s |
+| Server, streamed 49K prompt: longest gap without a byte, kernel 7.4 | — | 1.6 s (keepalive; was 107–116 s) |
+| Server, prefill of a 28-token chat prompt, kernel 7.4 | — | 0.36–0.38 s (was 0.76–0.79 s) |
 | Server, prose at temperature 1.0, drafter loaded | 21.7 tok/s | 32.0 tok/s (32.5 without drafter) |
 | Load at 64K context / peak RAM in use | — | 12–15 s / about 21.4 GiB of 30.5, incl. ~5.5 GiB desktop |
 | Model swap in one server | — | 13–16 s |
@@ -197,8 +208,9 @@ Radeon 880M, balanced power profile, Qwen4-35B-A3B GSQ-RCO-IQ3_XXS, temperature 
 
 Models on an NTFS partition mounted with the ntfs3 kernel driver; with ntfs-3g (FUSE) prefill was about a
 third slower and DFlash2 about 12% slower, because ntfs-3g drops the n-gram table's page cache whenever a
-process opens it. Keep the n-gram table on a filesystem with a kernel driver. Decode is close to the memory
-bandwidth (dense weights at ~79 of ~90 GB/s).
+process opens it. Keep the n-gram table on a filesystem with a kernel driver. Decode is at the memory
+bandwidth: dense weights at 86.7 GB/s and experts at 84 GB/s against a measured 88.5 GB/s read ceiling
+(kernel 7.4).
 
 For comparison, llama.cpp (Vulkan, UD-IQ4_XS) on the same laptop: about 25 tok/s decode, 440 tok/s
 prefill at pp4096.
