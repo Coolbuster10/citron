@@ -30,6 +30,8 @@ branch**: their GPU-specific behaviour is meant to stay upstream's (see "What ch
   `/health` counts device losses and invalid outputs and returns 503 if a rebuild failed.
 - **DFlash2 governor**: with sampling, drafting is often slower than plain decode. The server measures
   both per 64 decoded tokens and uses the faster, re-probing now and then; greedy requests always draft.
+  Greedy DFlash2 output is not bit-identical to plain greedy decoding (a few percent of tokens differ, mostly
+  near-ties; NOTES-880M.md, "Greedy DFlash2 vs plain decoding").
 - **Images**: upstream's `--mmproj` support (data URLs, llama.cpp's mtmd encoder on the CPU). This branch
   adds http(s) image URLs (public addresses only), a per-model `mmproj` in the config, and a note instead
   of an error when a model without a projector receives an image.
@@ -54,6 +56,31 @@ The Qwen4-35B-A3B GSQ-RCO-IQ3_XXS GGUF and its n-gram table, from
 [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF):
 the `-00001-of-00002` model file, the `-00002-of-00002` n-gram table (or a table from `ngram/`), and for
 images `mmproj-Qwen4-35B-A3B-BF16.gguf`. For speculative decoding, a DFlash2 Q8 drafter.
+
+### DFlash2 drafter for coding agents: DBlaze-FT
+
+For coding agents, use [nxtlvltech/DBlaze-FT-Qwen4-35B-A3B](https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B)
+(Apache-2.0) instead of RadixArk's drafter. It is RadixArk's drafter retrained on Qwen4 answers, with the same
+architecture. Measured on the 880M (NOTES-880M.md, "Greedy DFlash2 vs plain decoding"):
+
+- **Overall:** +6.7% vs RadixArk, weighting coding 75% and English 25%.
+- **Coding agent with tool calls:** +27.2%. With sampling it keeps drafting where RadixArk falls back to
+  plain decode.
+- **Write and edit code, English, 30K-token context:** within −1.0% to +1.2%.
+- **Quality:** 40/40 on the 40-question maths and code check, against 39/40 for RadixArk and 40/40 for plain
+  decoding.
+
+Convert its BF16 GGUF ([download](https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B/resolve/211e9b5a21aa77accf2c200ba6d6e2d3d7e330ee/DBlaze-FT-Qwen4-35B-A3B-bf16.gguf))
+like RadixArk's. It records its feature tap as `dflash.target_feature_tap = "attn_input"`, which is the same
+features as Citron's `hc_mixed`. Citron requires `dflash.target_feature`, so set that key while quantizing:
+
+```sh
+llama-quantize --tensor-type 'selector_.*=bf16' --override-kv dflash.target_feature=str:hc_mixed \
+  DBlaze-FT-Qwen4-35B-A3B-bf16.gguf DBlaze-FT-Qwen4-35B-A3B-Q8_0.gguf q8_0
+```
+
+Without the override, Citron stops with "unsupported DFlash2 architecture". The result has the same tensors as
+a conversion from the repository's `model.safetensors` and gives the same greedy output.
 
 ## Run
 
@@ -220,4 +247,5 @@ prefill at pp4096.
 - The engine is [Citron](https://github.com/kazuho/citron) by Kazuho Oku; this branch only adapts it.
 - The GSQ-RCO quantization of Qwen4-35B-A3B is by [ISTA-DASLab](https://huggingface.co/ISTA-DASLab).
 - The DFlash2 drafter is by RadixArk, in the GGUF conversion by [gufo-org](https://huggingface.co/gufo-org).
+  The DBlaze-FT drafter is by [nxtlvltech](https://huggingface.co/nxtlvltech).
 - The port and tuning were built with [Claude Code](https://claude.com/claude-code) (Anthropic).

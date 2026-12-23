@@ -317,3 +317,53 @@ changed wording after a few tokens. Harmless and upstream's design, not a bug.
   comparable to Citron vs llama.cpp under teacher forcing (top-1 59–62/64, see BENCHMARKS-880M.md).
 - Consequence: temperature-0 output can change wherever a prompt is split differently (batch plan, server tail
   widths, cache reuse boundaries); check-880m's one-shot plans are unaffected by the port.
+
+## Greedy DFlash2 vs plain decoding (2026-12-22)
+
+Result: greedy DFlash2 output is not bit-identical to plain greedy decoding. About 3% of tokens differ, mostly
+near-ties, with every drafter. The 40-question check below finds no large accuracy drop.
+
+Diagnosis (RadixArk drafter, exact token ids): not a verification, rollback or commit bug. Re-verifying from a
+clean state picks plain decoding's token, and rejected drafts leave no trace in the state. The verify rows and
+the decode step agree to FP32 rounding (~1e-7), but those differences sometimes cross a discrete boundary (int8
+activation rounding, the top-8 expert choice). The DeltaNet recurrent state then carries the difference forward.
+Run-to-run variation comes from upstream's `DFlash2::AdaptiveWindow`, which picks greedy draft lengths from
+wall-clock timings; `--no-dflash2-adaptive` makes runs repeatable. Making the output identical would need
+verification kernels with the decode path's exact reduction order and quantization. Upstream's `benchmark.md`
+reports byte-identical output on its GPU; that does not hold on the 880M.
+
+Emitted token vs the top choice of a clean token-by-token replay (2,044 tokens, temperature 0, thinking on):
+
+| Path | not the replay's top | by > 0.5 nats | by > 1.0 nats |
+|---|---:|---:|---:|
+| DFlash2, adaptive on | 3.4% | 0.7% | 0.3% |
+| DFlash2, adaptive off | 3.4% | 1.2% | 0.4% |
+| plain decoding | 0 | 0 | 0 |
+
+Quality: 20 maths questions with exact answers and 20 small Python functions with tests. Temperature 0,
+thinking on, 8,192-token limit, nothing truncated.
+
+| Path | correct | maths | code | tok/s |
+|---|---:|---:|---:|---:|
+| plain decoding | 40/40 | 20/20 | 20/20 | 33.2 |
+| DFlash2, RadixArk | 39/40 | 20/20 | 19/20 | 75.1 |
+| DFlash2, DBlaze-FT | 40/40 | 20/20 | 20/20 | 74.4 |
+
+Only `roman_to_int` changed (RadixArk mapped "IV" to 5). 40 questions can only reveal a large drop.
+
+Drafters: tokens / decode time vs RadixArk. Each drafter and category got a fresh server, in rotated order.
+Each category had 3 prompts, each run at temperature 0 and at 1.0 with seeds 11 and 22 (800 tokens, thinking
+on). The score weights coding 75% and English 25%.
+
+| Category | plain | RadixArk | incoai | DBlaze-FT |
+|---|---:|---:|---:|---:|
+| write code | −22.1% | 41.9 tok/s | −1.1% | +1.2% |
+| edit code | −28.3% | 45.6 tok/s | −2.2% | −0.5% |
+| coding agent (tool calls) | −16.3% | 39.8 tok/s | +1.0% | +27.2% |
+| English | −6.3% | 34.8 tok/s | −1.6% | −1.0% |
+| 30K-token code context (t=0 only) | −39.1% | 52.7 tok/s | −2.6% | −0.2% |
+| score | −18.2% | 0 | −1.0% | **+6.7%** |
+
+DBlaze-FT's agent gain comes from sampling: at temperature 1.0 the governor turned drafting off for 12% of its
+agent tokens, against 85% for RadixArk and 88% for incoai. With sampling, no drafter beats plain decoding on
+English (32.0–32.6 vs 32.7 tok/s).
