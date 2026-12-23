@@ -20,7 +20,7 @@ class PromptSpillTest < Minitest::Test
     def kv_bytes(n) = n*8
     def snapshot = [[[position,@tokens.sum].pack('Q2')],@tokens.last]
 
-    def prefill(ids, pacer: nil)
+    def prefill(ids, pacer: nil, following: [])
       pos = position
       @rows[pos,ids.size] = ids
       @tokens.concat(ids)

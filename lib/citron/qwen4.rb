@@ -1240,14 +1240,35 @@ module Citron
       end
     end
 
-    # Start reading the n-gram rows of the tokens after the ones written next, so
-    # the reads overlap the GPU work in between. The history is left unchanged.
+    # Run the block (a GPU batch) while a thread asks the kernel to read the n-gram
+    # rows of the tokens written after it, so the reads overlap the batch. The
+    # history is left unchanged. One read-ahead at a time, joined before the block's
+    # call returns or raises and by close, so it never outlives the mapping. A failed
+    # read-ahead is only logged: write_inputs reads the rows anyway.
     def prefetch(ids)
+      return yield unless ids && ids.size > 1
+      finish_prefetch
       saved = @history.dup
-      _,rows = ple_rows(Images.plain(ids))
-      @shard.prefetch_packed(rows)
-    ensure
-      @history.replace(saved)
+      begin
+        _,rows = ple_rows(Images.plain(ids))
+      ensure
+        @history.replace(saved)
+      end
+      @readahead = Thread.new do
+        @shard.prefetch_packed(rows)
+      rescue StandardError => e
+        warn "citron: n-gram read-ahead failed (#{e.message}); reading the rows when needed"
+      end
+      begin
+        yield
+      ensure
+        finish_prefetch
+      end
+    end
+
+    def finish_prefetch
+      @readahead&.join
+      @readahead = nil
     end
 
     def ple_rows(ids)
@@ -1268,6 +1289,7 @@ module Citron
     end
 
     def close
+      finish_prefetch
       @main.close
       @shard.close
     end

@@ -325,15 +325,18 @@ module Citron
     def active_weight_bytes(gguf: false) = @active.sum { |g,_,_| g.active_weight_bytes(gguf:gguf) }
 
     # pacer: integrated GPUs choose each batch's width with it (shared across requests).
-    def prefill(ids, pacer: PrefillPacer.new, &block)
+    # following: the prompt tokens after ids, prefilled by the next call; the last
+    # batch reads their n-gram rows ahead like any other batch's successor.
+    def prefill(ids, pacer: PrefillPacer.new, following: [], &block)
       raise 'pending verification' if @pending
       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
       offset = 0
       widths = [[@batch,1]] + @active.first.first.tail_modes + [[1,0]]
-      return paced_prefill(ids, widths, pacer, &block) if @integrated
+      ahead = following.empty? ? ids : ids + following
+      return paced_prefill(ids, ahead, widths, pacer, &block) if @integrated
       widths.each do |width,mode|
         while offset+width <= ids.size
-          forward(ids.slice(offset,width),mode,false,upcoming:ids.slice(offset+width,width))
+          forward(ids.slice(offset,width),mode,false,upcoming:ahead.slice(offset+width,width))
           yield(@position-width,width) if block_given?
           offset += width
         end
@@ -342,12 +345,12 @@ module Citron
 
     # The widest recorded schedule whose GPU jobs stay within the pacer's budget,
     # batch after batch, each submitted as jobs of at most that budget.
-    def paced_prefill(ids, schedules, pacer)
+    def paced_prefill(ids, ahead, schedules, pacer)
       offset = 0
       longest = ->(mode) { @chain[0...-1].map { |ctx| Compute.longest_segment(ctx, mode) }.max / 1000 }
       while offset < ids.size
         width, mode, jobs = pacer.choose(schedules,ids.size-offset,longest)
-        forward(ids.slice(offset,width),mode,false,upcoming:ids.slice(offset+width,width),jobs:jobs)
+        forward(ids.slice(offset,width),mode,false,upcoming:ahead.slice(offset+width,width),jobs:jobs)
         pacer.record(width,longest.(mode))
         yield(@position-width,width) if block_given?
         offset += width
@@ -461,7 +464,6 @@ module Citron
     def forward(ids,mode,head,checkpoint:false,upcoming:nil,jobs:nil)
       raise RangeError, 'input exceeds context' if @position+ids.size > @capacity
       @embedding.write_inputs(@active,ids,@images)
-      @embedding.prefetch(upcoming) if upcoming && upcoming.size > 1
       positions = (@position...@position+ids.size).to_a.pack('L<*')
       @active.each do |g,_,arena|
         next if !head && g==@active.last.first
@@ -486,7 +488,7 @@ module Citron
         phase = @pending ? @langfix_phase.dup : @langfix_phase
         graph.write_langfix_phase(arena,phase,plain)
       end
-      run(mode,head,checkpoint:checkpoint,jobs:jobs)
+      @embedding.prefetch(upcoming) { run(mode,head,checkpoint:checkpoint,jobs:jobs) }
       @pending_prompt_features = mode == 1 && @batch > Qwen4VerifierGraph::TAIL_WIDTH
       @tokens&.concat(ids) unless @pending
       @position += ids.size
