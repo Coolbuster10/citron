@@ -181,12 +181,7 @@ module Citron
       @draft_stats = nil
       boundary = ids.size - 1
       position = select_session(key,ids,boundary,reuse)
-      unless position == @target.position
-        target_state, draft_state = saved_state(@checkpoints[position])
-        @target.rewind(position,target_state)
-        @drafter&.rewind(draft_state)
-        self.checkpoints = @checkpoints.reject { |n,_| n > position }
-      end
+      rewind(position) unless position == @target.position
       trim_parked(@session_limit-1, @checkpoints.size*state_bytes)
       @key = key
       @cached_tokens = @target.position
@@ -207,11 +202,7 @@ module Citron
           rescue Cancelled
             # The drafter may have skipped the prefix of this batch in
             # anticipation of a sliding window that will never arrive.
-            if @drafter
-              @target.rewind(0,nil)
-              @drafter.rewind(nil)
-              self.checkpoints = {}
-            end
+            rewind(@checkpoints.keys.max || 0) if @drafter
             raise
           end
           next unless @drafter
@@ -263,6 +254,14 @@ module Citron
     end
 
     private
+
+    # Return to a checkpoint of the live sequence, or to its start.
+    def rewind(position)
+      target_state, draft_state = saved_state(@checkpoints[position])
+      @target.rewind(position,target_state)
+      @drafter&.rewind(draft_state)
+      self.checkpoints = @checkpoints.reject { |n,_| n > position }
+    end
 
     def bind(sampling,prompt_tokens)
       # Record the long-prompt schedules once; the same graphs accept short tails.

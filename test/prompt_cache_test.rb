@@ -306,6 +306,30 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
+  # The drafter must return to a saved state, but the chat before it is still valid.
+  def test_cancelling_a_prompt_keeps_the_chat_up_to_the_last_checkpoint
+    with_cache do |cache|
+      warm(cache,[1,2,3,4])
+      drafter = Struct.new(:state) do
+        def rewind(state) = self.state = state
+        def flush_injection; end
+        def inject(*, **) = nil
+        def state_bytes = 1
+        def snapshot = :new
+      end.new(:live)
+      cache.instance_variable_set(:@drafter,drafter)
+      cache.instance_variable_get(:@checkpoints).transform_values! { |target,_| [target,:saved] }
+      timings = Object.new
+      def timings.start_prompt(*); end
+      def timings.advance_prompt(_) = raise(Citron::PromptCache::Cancelled)
+      assert_raises(Citron::PromptCache::Cancelled) do
+        cache.generate([1,2,3,4,5,6],0,sampling:@sampling,seed:1,reuse:true,timings:timings) { }
+      end
+      assert_equal :saved,drafter.state
+      assert_equal 3,warm(cache,[1,2,3,4,5,6])
+    end
+  end
+
   def test_automatic_restore
     with_cache do |cache|
       assert_equal 0,warm(cache,[1,2,3,4])
