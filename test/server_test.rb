@@ -401,6 +401,21 @@ class ServerTest < Minitest::Test
     assert_equal [400,'exceed_context_size_error',2,2],[status,*JSON.parse(body)['error'].values_at('type','n_prompt_tokens','n_ctx')]
   end
 
+  def test_api_key
+    @server.instance_variable_set(:@cache,nil)
+    @server.instance_variable_set(:@api_keys,[Digest::SHA256.digest('secret')])
+    status = lambda do |path,headers|
+      req = Request.new(path,'GET','')
+      req.define_singleton_method(:[]) { |name| headers[name] }
+      res = Response.new(200)
+      @server.handle(req,res)
+      res.status
+    end
+    assert_equal 200,status.('/health',{})
+    [{},{'authorization'=>'Bearer wrong'},{'authorization'=>'secret'},{'x-api-key'=>''}].each { |headers| assert_equal 401,status.('/v1/models',headers) }
+    [{'authorization'=>'Bearer secret'},{'x-api-key'=>'secret'}].each { |headers| assert_equal 200,status.('/v1/models',headers) }
+  end
+
   def test_requests_without_a_seed_sample_with_their_own
     @server.instance_variable_set(:@seed, nil)
     seeds = Array.new(4) do

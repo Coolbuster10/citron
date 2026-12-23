@@ -1,3 +1,4 @@
+require 'digest'
 require 'json'
 require 'securerandom'
 require 'webrick'
@@ -194,8 +195,12 @@ module Citron
     # resident at a time: a request naming another one unloads the current one first.
     def initialize(path = nil, config: nil, context_size: ServedModel::DEFAULT_CONTEXT, draft: nil, mmproj: nil, model_id: nil,
                    reasoning: Sampling::DEFAULT_EFFORT, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4,
-                   cache_ram: 1024, cache_storage: :ram, seed: nil, max_output_tokens: nil, **sampling_options)
+                   cache_ram: 1024, cache_storage: :ram, seed: nil, max_output_tokens: nil, api_key_file: nil, **sampling_options)
       @seed, @max_output_tokens = seed, max_output_tokens
+      if api_key_file
+        @api_keys = File.readlines(api_key_file, chomp: true).map(&:strip).reject(&:empty?).map { |key| Digest::SHA256.digest(key) }
+        raise ArgumentError, 'the API key file holds no key' if @api_keys.empty?
+      end
       @sampling_options = sampling_options
       @cache_options = {looped: looped, langfix: langfix, gpu_index: gpu_index, sessions: cache_sessions, ram_mib: cache_ram,
                         storage: cache_storage}
@@ -235,6 +240,9 @@ module Citron
       route = req.path
       method = req.request_method
       anthropic = route.start_with?('/v1/messages')   # Anthropic-shaped errors
+      unless route == '/health' || authorized?(req)
+        return error(res, 401, 'Invalid API Key', anthropic: anthropic)
+      end
       listed = @models.flat_map { |m| m.names.map { |n| model_object(m, n) } }
       result = case route
                when '/health' then return health(res)
@@ -283,6 +291,13 @@ module Citron
     end
 
     private
+
+    # Digests are compared, so that the time taken says nothing about a key.
+    def authorized?(req)
+      return true unless @api_keys
+      given = req['authorization'].to_s[/\ABearer\s+(.+)\z/i, 1] || req['x-api-key'].to_s
+      @api_keys.include?(Digest::SHA256.digest(given.strip))
+    end
 
     # In single-model mode any name is served (like llama-server) unless CITRON_STRICT_MODEL
     # is set. With a config, unknown names are refused and no name means the resident model.
@@ -405,10 +420,10 @@ module Citron
     def error(res, status, message, code = nil, anthropic: false)
       res.status = status
       if anthropic
-        type = {404 => 'not_found_error', 500 => 'api_error'}.fetch(status, 'invalid_request_error')
+        type = {401 => 'authentication_error', 404 => 'not_found_error', 500 => 'api_error'}.fetch(status, 'invalid_request_error')
         return res.body = JSON.generate(type: 'error', error: {type: type, message: message})
       end
-      res.body = JSON.generate(error: {message: message, type: status == 500 ? 'server_error' : 'invalid_request_error', code: code})
+      res.body = JSON.generate(error: {message: message, type: {401 => 'authentication_error', 500 => 'server_error'}.fetch(status, 'invalid_request_error'), code: code})
     end
 
     # llama-server's helpers around a prompt, none of which needs the GPU state.
