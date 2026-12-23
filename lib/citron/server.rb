@@ -165,7 +165,7 @@ module Citron
       'typical_p' => [1], 'typ_p' => [1], 'mirostat' => [0], 'repeat_last_n' => [Sampling::HISTORY],
       'reasoning_format' => %w[auto deepseek], 'backend_sampling' => [false]
     }.freeze
-    TEMPLATE_FIELDS = %w[enable_thinking reasoning_effort].freeze
+    TEMPLATE_FIELDS = %w[enable_thinking reasoning_effort preserve_thinking].freeze
 
     def self.listen(path, host: '127.0.0.1', port: 8080, **options)
       ui = UI_DIRS.find { |dir| File.file?(File.join(dir, 'index.html')) }
@@ -429,7 +429,8 @@ module Citron
         effort = effort_level(data['reasoning_effort']) if data['reasoning_effort']
       end
       sampling = Sampling.new(reasoning: effort, draft: model.draft, **@sampling_options.merge(options))
-      conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), images: model.vision?) if chat
+      conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), images: model.vision?,
+                              keep_reasoning: kwargs['preserve_thinking'] != false) if chat
       text = chat ? conversation.prompt(sampling) : data['prompt']
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
       ids = chat ? prompt_ids(model, text, conversation.images) : Vocab.tokens(model.vocab, text)

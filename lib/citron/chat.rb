@@ -20,8 +20,10 @@ module Citron
 
     # images: false when the model cannot see images; their parts (and other
     # attachments) then become a note, so a conversation can go on without them.
-    def initialize(messages, tools, choice, images: true)
+    # keep_reasoning: false drops the reasoning before the last user turn.
+    def initialize(messages, tools, choice, images: true, keep_reasoning: true)
       @see_images = images
+      @keep_reasoning = keep_reasoning
       raise ArgumentError, 'messages must be a nonempty array' unless messages.is_a?(Array) && !messages.empty?
       raise ArgumentError, 'tool_choice must be auto or none' unless %w[auto none].include?(choice)
       raise ArgumentError, 'tools must be an array' unless tools.is_a?(Array)
@@ -46,7 +48,8 @@ module Citron
         header << "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>"
       end
       @images = []
-      turns = @messages.map do |msg|
+      last_user = @keep_reasoning ? 0 : @messages.rindex { |msg| msg.is_a?(Hash) && msg['role'] == 'user' } || 0
+      turns = @messages.each_with_index.map do |msg, i|
         raise ArgumentError, 'invalid chat message' unless msg.is_a?(Hash) && %w[system developer user assistant tool].include?(msg['role'])
         role = msg['role'] == 'developer' ? 'system' : msg['role']
         content = msg['content']
@@ -67,7 +70,8 @@ module Citron
           content = plain(role == 'assistant' ? content.strip : content)
         end
         if role == 'assistant'
-          content = "<think>#{plain(checked(msg.fetch('reasoning_content','')).strip)}</think>#{content}"
+          reasoning = i < last_user ? '' : checked(msg['reasoning_content'] || '').strip
+          content = "<think>#{plain(reasoning)}</think>#{content}"
           calls = msg.fetch('tool_calls', [])
           raise ArgumentError, 'tool_calls must be an array' unless calls.is_a?(Array)
           calls.each { |call| content << render_call(call) }

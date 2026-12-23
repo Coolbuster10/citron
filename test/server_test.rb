@@ -202,6 +202,15 @@ class ServerTest < Minitest::Test
   # A message can mention the template's delimiters: their text in a message
   # is tokenized as ordinary text, while the template's own become the
   # special tokens; user-defined tokens are matched in both, as llama.cpp does.
+  def test_earlier_reasoning_can_be_dropped
+    messages = [{'role'=>'user','content'=>'a'},{'role'=>'assistant','reasoning_content'=>'old','content'=>'b'},
+                {'role'=>'user','content'=>'c'},{'role'=>'assistant','reasoning_content'=>'new','content'=>'d'}]
+    text = ->(keep) { Citron::Chat.new(messages,[],'auto',keep_reasoning:keep).prompt(Citron::Sampling.new(reasoning:'high')).tr("\xFF\xFE".b,''.b) }
+    assert_includes text.(true),'<think>old</think>b'
+    assert_includes text.(false),'<think></think>b'
+    assert_includes text.(false),'<think>new</think>d'
+  end
+
   def test_message_text_never_becomes_a_delimiter
     specials = [[900,'<|im_start|>',false],[901,'<|im_end|>',false],[902,'<think>',true],[903,'</think>',true]]
     bytes = ->(_, text, parse = true, add = true) do
