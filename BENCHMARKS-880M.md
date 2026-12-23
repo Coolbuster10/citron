@@ -454,3 +454,37 @@ NOTES-880M.md, "Block prefill vs token-by-token prefill").
 Upstream `bdc717e` (packed Q8 mixer-down for prompt tails up to 2048 rows) was ported and tested, then left
 out: on the 49K prefill, alternating runs, 490.4 / 493.4 / 515.1 tok/s without it (mean 499.6) and 502.7 /
 503.9 / 495.9 with it (mean 500.8), +0.2%, below the 2% bar (outputs equal to the reference both ways).
+
+## 2026-12-23 — n-gram read-ahead overlaps prompt batches
+
+Before: `bd8628a`. After: `b1649aa` (merge of `0ca965f`). Kernel 7.4.0, balanced, plugged in, laptop on its
+stand. Server with a 64K context (`--cache-size 2048 --cache-sessions 2`, 150 ms budget) and the DBlaze-FT
+drafter, a fresh server per run, before and after alternating. The 49K RFC prompt (49,303 tokens) as one chat
+request, then three uncached short prompts and a 256-token greedy DFlash2 decode. GPU idle comes from the
+server process's amdgpu fdinfo compute counter (sampled every ~1 ms) between the first prompt batch and the
+end of the last prompt submission.
+
+| Measurement | Before | After | Change |
+|---|---|---|---|
+| 49K server prefill, tok/s | 478.2 / 499.6 / 482.4 (mean 486.7) | 501.5 / 507.2 / 507.4 (mean 505.4) | **+3.8%** |
+| GPU idle during the prefill | 6.3% (8.4 / 5.8 / 4.8) | 3.5% (4.0 / 3.4 / 3.3) | −2.8 points |
+| – between submissions | 4.3% | 1.5% | read-ahead overlapped |
+| – inside submissions (between 150 ms jobs) | 2.0% | 2.1% | unchanged |
+| Short prompts, 46 / 79 / 245 tokens, mean prefill | 450 / 490 / 1019 ms | 456 / 485 / 1028 ms | within noise |
+| Server DFlash2, alone on a fresh server (6 requests each) | 79.99 tok/s | 80.21 tok/s | +0.3% |
+| CLI decode, summary prompt, tok/s | 33.01 / 33.74 / 34.00 (mean 33.58) | 33.91 / 34.33 / 34.09 (mean 34.11) | +1.6% |
+| CLI DFlash2 (DBlaze), tok/s | 61.55 / 62.73 / 61.21 (mean 61.83) | 63.74 / 59.61 / 61.98 (mean 61.78) | −0.1% |
+| Frame probe during the 49K prefill, late frames | 1.1% (66/6231), max 115.7 ms, 10 > 50 ms, 1 > 100 ms | 1.0% (62/5982), max 97.6 ms, 10 > 50 ms, 0 > 100 ms | unchanged |
+
+The slowest after-run (501.5) beats all three before-runs (best 499.6). Server DFlash2 right after the long
+prefill measured 79.89 → 79.06 tok/s with identical acceptance (211/284 every run); alone, with the after-run
+first, it is 79.99 → 80.21, so that difference was run order. Prefill under the frame probe is lower (469.4 →
+488.0 tok/s) because the probe window draws on the same GPU.
+
+What the GPU waited for before, from a host trace of one prefill: before each 2,048-token batch the host asked
+the kernel to read the next batch's n-gram rows (one madvise per row on the ntfs3 table, 0.1–0.2 s), which gave
+the clock and power dips every ~4 s. The first batch of each 8,192-token slice read its rows cold (0.3–0.6 s),
+which gave the deeper dips every ~17 s. Checkpoints cost 20–40 ms.
+
+check-880m (balanced): base, Swift and SC117, all four tests each, equal their references (12/12) with the
+read-ahead, rfc batch plan unchanged (2x256 23x2048 1x1024 1x512 1x128 1x18). `rake test` passes (103 runs).
