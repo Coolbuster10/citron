@@ -7,6 +7,7 @@ class PromptCacheTest < Minitest::Test
   # state, which can rewind only to a saved boundary.
   class Target
     attr_reader :tokens, :prefills
+    attr_accessor :sampling
     def initialize
       @tokens, @rows, @prefills = [], [], []
     end
@@ -305,7 +306,7 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
-  def test_automatic_restore_and_model_graph_change
+  def test_automatic_restore
     with_cache do |cache|
       assert_equal 0,warm(cache,[1,2,3,4])
       assert_equal 0,warm(cache,[5,6,7,8])
@@ -313,5 +314,29 @@ class PromptCacheTest < Minitest::Test
       @sampling = Citron::Sampling.new(temperature:0.5,top_k:4)
       assert_equal 3,warm(cache,[1,2,3,4])
     end
+  end
+
+  # A chat title with other settings must neither reload the model nor lose the chat.
+  def test_requests_with_other_settings_share_the_graphs
+    targets = []
+    open = lambda do |*, candidates:, **, &ready|
+      targets << [candidates, Target.new]
+      ready.call(targets.last.last)
+    end
+    cache = Citron::PromptCache.new(nil,nil,32768)
+    Citron::Qwen4Verifier.stub(:open, open) do
+      warm(cache,[1,2,3,4])
+      [{reasoning: 'off'}, {temperature: 0}, {top_k: 4}, {repetition_penalty: 1.3}].each do |settings|
+        @sampling = Citron::Sampling.new(**settings)
+        assert_equal 3,warm(cache,[1,2,3,4])
+        assert_same @sampling,targets.last.last.sampling
+      end
+      assert_equal [20],targets.map(&:first)
+      @sampling = Citron::Sampling.new(top_k:21)
+      assert_equal 3,warm(cache,[1,2,3,4])   # parked in host memory over the change
+      assert_equal [20,64],targets.map(&:first)
+    end
+  ensure
+    cache&.close
   end
 end

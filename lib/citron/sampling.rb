@@ -69,7 +69,7 @@ module Citron
     end
 
     def target(row)
-      ids, logits = row.unpack('L<e'*(row.bytesize/8)).each_slice(2).to_a.transpose
+      ids, logits = row.unpack('L<e'*(row.bytesize/8)).each_slice(2).first(@top_k).transpose
       Sampling.distribution(ids,logits,@temperature,@top_p,@min_p)
     end
 

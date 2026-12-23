@@ -59,6 +59,7 @@ module Citron
   class PromptCache
     class Cancelled < StandardError; end
     SPACING = 8192
+    CANDIDATES = [20, 64].freeze
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
     # device_losses, invalid_outputs: GPU faults survived; gpu_error: why a rebuild failed.
     # draft_stats: the last generation's DFlash2 proposals ({proposed:, accepted:}), or nil.
@@ -266,14 +267,16 @@ module Citron
     def bind(sampling,prompt_tokens)
       # Record the long-prompt schedules once; the same graphs accept short tails.
       batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
-      candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
-      key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
-      return if key == @configuration
+      # Requests with other settings share the graphs: penalties are an input and a
+      # smaller top-k uses the first candidates. Only a top-k above 20 needs others.
+      candidates = CANDIDATES.find { |n| sampling.top_k <= n }
+      key = [batch,candidates]
+      return @target.sampling = sampling if key == @configuration
       park(@session_limit) if @target
       release_graph
       @lifetime = Compute::Lifetime.new
       draft = DraftGraph.new(@draft,8,target:@model) if @draft
-      Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
+      Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,penalties:true,
                          taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
                          lifetime:@lifetime,prompt_tokens:prompt_tokens,ngram:@ngram) do |target|
         @target = target

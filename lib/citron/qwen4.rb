@@ -6,6 +6,7 @@ require_relative 'images'
 module Citron
   # Single-sequence Qwen4 trunk. Groups exchange four residual streams on device.
   class Qwen4 < Graph
+    PENALTY_WORDS = Sampling::HISTORY + 2 # recent tokens, presence and repetition penalty
     # Compact projection IDs occupy the range starting at 32. A nil layout
     # reads GGUF blocks directly. :compact interleaves an equal-size tile.
     TILES = %w[IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS Q8_0 Q4_K IQ1_S IQ1_M Q3_K Q2_K Q5_K Q6_K].to_h do |type|
@@ -47,7 +48,7 @@ module Citron
       verifier ? 512 : 768
     end
 
-    def initialize(*args, candidates: 0, langfix: false, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), **kwargs)
+    def initialize(*args, candidates: 0, langfix: false, sampling: nil, penalties: sampling&.penalties?, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), **kwargs)
       raise ArgumentError, 'supported batches are 1 through 32 or 64, 128, 256, 512, 768, 1024, 2048, 4096 or 8192' unless batch.between?(1,32) || [64,128,256,512,768,1024,2048,4096,8192].include?(batch)
       @prompt_cache_layer = prompt_cache_layer
       @unused_prompt_queries = []
@@ -68,6 +69,7 @@ module Citron
       @split_ffn = split_ffn
       @candidates = candidates
       @sampling = sampling
+      @penalties = penalties
       @keep_checkpoints = checkpoints
       @select_scratch = []
       @row_units = []
@@ -86,12 +88,17 @@ module Citron
       end
     end
 
+    # The settings of the next request, for graphs that outlive one.
+    attr_writer :sampling
+
     # Each verifier row sees the committed prefix and its own speculative inputs.
+    # Without penalties no token is listed, which leaves the logits untouched.
     def write_penalty_history(arena, history, ids)
+      values = [bits(@sampling.presence_penalty), bits(@sampling.repetition_penalty)]
       rows = ids.map do |id|
         history = (history + [id]).last(Sampling::HISTORY)
-        unique = history.uniq
-        unique.fill(0xffffffff, unique.size...Sampling::HISTORY)
+        unique = @sampling.penalties? ? history.uniq : []
+        unique.fill(0xffffffff, unique.size...Sampling::HISTORY) + values
       end
       data = rows.flatten.pack('L<*')
       arena[@penalty_input*4,data.bytesize] = data
@@ -106,9 +113,9 @@ module Citron
     private
 
     def select_output(greedy)
-      if @sampling&.penalties?
-        @penalty_input = alloc(Sampling::HISTORY)
-        record(0, 1, 42, @output, @penalty_input, bits(@sampling.presence_penalty), bits(@sampling.repetition_penalty))
+      if @penalties
+        @penalty_input = alloc(PENALTY_WORDS)
+        record(0, 1, 42, @output, @penalty_input)
       end
       return super if @candidates.zero?
       n = @output_size
@@ -177,7 +184,7 @@ module Citron
     def extra_inputs
       inputs = @ple_input ? [[@ple_input,@emb]] : []
       inputs << [@rope_input,ROPE_WORDS] if @rope_input
-      inputs << [@penalty_input,Sampling::HISTORY] if @penalty_input
+      inputs << [@penalty_input,PENALTY_WORDS] if @penalty_input
       inputs << [@reasoning_input,1] if @reasoning_input
       inputs
     end

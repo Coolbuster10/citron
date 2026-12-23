@@ -63,4 +63,10 @@ class SamplingTest < Minitest::Test
       assert_raises(ArgumentError) { Citron::Sampling.new(**args) }
     end
   end
+
+  def test_top_k_uses_the_first_candidates
+    row = [7,3.0, 8,2.0, 9,1.0].pack('L<eL<eL<e')
+    assert_equal [7,8], Citron::Sampling.new(top_k: 2, top_p: 1.0).target(row).keys
+    assert_equal [7,8,9], Citron::Sampling.new(top_k: 20, top_p: 1.0).target(row).keys
+  end
 end
