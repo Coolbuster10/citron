@@ -146,6 +146,27 @@ module Citron
     UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.expand_path("../../#{p}", __dir__) }.freeze
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
 
+    # Everything a generation request may contain. A setting that this server cannot
+    # honor is refused, so that a client never believes it had an effect.
+    REQUEST_FIELDS = (SAMPLE_FIELDS + %w[
+      model messages prompt tools tool_choice chat_template_kwargs reasoning_effort continue_final_message
+      add_generation_prompt repeat_penalty seed stop max_tokens max_completion_tokens n_predict cache_prompt
+      prompt_cache_key stream stream_options timings_per_token return_progress]).freeze
+    # Fields that cannot change an answer here: labels for hosted services, the choice
+    # of a slot (there is one), extra diagnostics in the reply, the interval of idle
+    # stream comments (one second), and arming llama.cpp's control endpoint (absent here).
+    INERT_FIELDS = %w[user metadata store service_tier safety_identifier id_slot verbose response_fields
+                      sse_ping_interval reasoning_control].freeze
+    # Unsupported settings, with the values that leave them off.
+    OFF_VALUES = {
+      'n' => [1], 'logprobs' => [false], 'top_logprobs' => [0], 'n_probs' => [0], 'logit_bias' => [{}, []], 'echo' => [false],
+      'suffix' => [''], 'grammar' => [''], 'response_format' => [{'type' => 'text'}], 'parallel_tool_calls' => [true],
+      'frequency_penalty' => [0], 'dry_multiplier' => [0], 'xtc_probability' => [0], 'dynatemp_range' => [0],
+      'typical_p' => [1], 'typ_p' => [1], 'mirostat' => [0], 'repeat_last_n' => [Sampling::HISTORY],
+      'reasoning_format' => %w[auto deepseek], 'backend_sampling' => [false]
+    }.freeze
+    TEMPLATE_FIELDS = %w[enable_thinking reasoning_effort].freeze
+
     def self.listen(path, host: '127.0.0.1', port: 8080, **options)
       ui = UI_DIRS.find { |dir| File.file?(File.join(dir, 'index.html')) }
       raise ArgumentError, 'Build the llama.cpp chat UI with rake chat_ui' unless ui
@@ -370,17 +391,23 @@ module Citron
       res.body = JSON.generate(error: {message: message, type: status == 500 ? 'server_error' : 'invalid_request_error', code: code})
     end
 
+    # Refuse the settings of a generation request that would have no effect.
+    def check_fields(data)
+      data.each do |name, value|
+        next if REQUEST_FIELDS.include?(name) || INERT_FIELDS.include?(name)
+        off = OFF_VALUES[name] or raise ArgumentError, "#{name} is not supported by Citron"
+        next if off.include?(value)
+        raise ArgumentError, "#{name} is not supported by Citron (only #{off.map { |v| JSON.generate(v) }.join(' or ')} is accepted)"
+      end
+    end
+
     # anthropic: reply options for /v1/messages (data is already a chat request).
     def completion(res, model, data, chat, conversation_id, anthropic: nil)
-      raise ArgumentError, 'only one choice is supported' unless data.fetch('n',1) == 1
-      if data['logprobs'] || (data['logit_bias'] && data['logit_bias'] != {}) || data['echo'] || data['suffix']
-        raise ArgumentError, 'log probabilities, logit bias, echo and suffix are unsupported'
-      end
+      data = data.compact   # null means unset
+      check_fields(data)
       if data['continue_final_message'] || data['add_generation_prompt'] == false
         raise ArgumentError, 'continuing a partial assistant message is unsupported'
       end
-      raise ArgumentError, 'only text output is supported' if data['response_format'] && data['response_format'] != {'type'=>'text'}
-      raise ArgumentError, 'frequency_penalty is unsupported' unless data.fetch('frequency_penalty',0) == 0
       stream = data.fetch('stream',false)
       raise ArgumentError, 'stream must be boolean' unless [true,false].include?(stream)
       live_timings = data.fetch('timings_per_token', false)
@@ -394,6 +421,8 @@ module Citron
       if chat
         kwargs = data.fetch('chat_template_kwargs', {})
         raise ArgumentError, 'expected a chat_template_kwargs object' unless kwargs.is_a?(Hash)
+        unknown = kwargs.compact.keys - TEMPLATE_FIELDS
+        raise ArgumentError, "chat_template_kwargs #{unknown.join(', ')} not supported by Citron" unless unknown.empty?
         effort = model.reasoning
         effort = kwargs['enable_thinking'] ? 'high' : 'off' if kwargs.key?('enable_thinking')
         effort = effort_level(kwargs['reasoning_effort']) if kwargs['reasoning_effort']

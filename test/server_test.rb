@@ -290,6 +290,20 @@ class ServerTest < Minitest::Test
     ENV.delete('CITRON_STRICT_MODEL')
   end
 
+  def test_refuses_settings_it_cannot_honor
+    message = {messages:[{role:'user',content:'x'}],max_tokens:1}
+    {grammar:'root ::= "yes"', json_schema:{type:'object'}, response_format:{type:'json_object'}, logprobs:true, n:2,
+     logit_bias:{'5'=>1}, frequency_penalty:0.5, parallel_tool_calls:false, tool_choice:'required', top_k:0,
+     mirostat:2, invented_setting:1, chat_template_kwargs:{invented:1}}.each do |name,value|
+      status,body = request(message.merge(name=>value))
+      assert_equal 400,status,name
+      assert_includes JSON.parse(body).dig('error','message').tr('-','_'),(name == :chat_template_kwargs ? 'invented' : name.to_s)
+    end
+    # Values that leave a setting off, null, and fields that cannot change the answer.
+    assert_equal 200,request(message.merge(grammar:'', response_format:{type:'text'}, logprobs:false, n:1, logit_bias:{},
+                                           frequency_penalty:0.0, seed:nil, user:'x', id_slot:0, tool_choice:'auto')).first
+  end
+
   def test_requests_without_a_seed_sample_with_their_own
     @server.instance_variable_set(:@seed, nil)
     seeds = Array.new(4) do
