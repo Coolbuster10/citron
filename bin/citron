@@ -109,8 +109,16 @@ begin
     abort 'draft file not found' if draft && !File.file?(draft)
     require_relative '../lib/citron/server'
     models = config ? {config: config} : {context_size: context_size, draft: draft}
-    Citron::Server.listen(model, **models, gpu_index: gpu_index, looped: looped, langfix: langfix, max_output_tokens: limit, **request_defaults, **server_options) do |server|
-      %w[INT TERM].each { |signal| trap(signal) { server.shutdown } }
+    server = nil
+    %w[INT TERM].each do |signal|
+      trap(signal) do
+        # Whatever a GPU job is still doing, the process ends within three seconds.
+        Thread.new { sleep 3; exit!(0) }
+        server ? server.shutdown : exit(0)
+      end
+    end
+    Citron::Server.listen(model, **models, gpu_index: gpu_index, looped: looped, langfix: langfix, max_output_tokens: limit, **request_defaults, **server_options) do |listening|
+      server = listening
     end
   else
     abort 'Server options require --listen' unless server_options.empty?

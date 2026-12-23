@@ -35,7 +35,7 @@ class ServerTest < Minitest::Test
     @server.instance_variable_set(:@strict, false)
     @server.instance_variable_set(:@seed, 1)
     @server.instance_variable_set(:@sampling_options, {})
-    @server.instance_variable_set(:@slot, Mutex.new)
+    @server.instance_variable_set(:@slot, Citron::Server::Line.new)
     @cache = Struct.new(:cached_tokens).new(0)
     @cache.define_singleton_method(:generate) { }
     @cache.define_singleton_method(:draft_stats) { nil }
@@ -414,6 +414,46 @@ class ServerTest < Minitest::Test
     assert_equal 200,status.('/health',{})
     [{},{'authorization'=>'Bearer wrong'},{'authorization'=>'secret'},{'x-api-key'=>''}].each { |headers| assert_equal 401,status.('/v1/models',headers) }
     [{'authorization'=>'Bearer secret'},{'x-api-key'=>'secret'}].each { |headers| assert_equal 200,status.('/v1/models',headers) }
+  end
+
+  def test_requests_wait_in_line_and_leave_it_when_their_client_goes
+    line = Citron::Server::Line.new
+    order, gone, release = [], false, Thread::Queue.new
+    enter = ->(name,check=nil) { size = line.size; Thread.new { line.synchronize(check) { order << name; release.pop } }.tap { Thread.pass until line.size > size } }
+    first = enter.(:a)
+    lost = enter.(:b,-> { gone })
+    lost.report_on_exception = false
+    others = [enter.(:c),enter.(:d)]
+    gone = true
+    assert_raises(Citron::PromptCache::Cancelled) { lost.value }
+    assert_equal 3,line.size
+    3.times { release << true }
+    [first,*others].each(&:join)
+    assert_equal [%i[a c d],0],[order,line.size]
+    assert_raises(RuntimeError) { line.synchronize { raise 'x' } }
+    refute line.locked?
+  end
+
+  def test_a_closed_connection_cancels
+    ours, theirs = UNIXSocket.pair
+    req = Request.new('/','POST','')
+    req.instance_variable_set(:@socket,ours)
+    check = @server.send(:gone_check,req)
+    refute check.call
+    theirs.write('x')
+    refute check.call
+    ours.read(1)
+    theirs.close
+    assert check.call
+    timings = Citron::Server::Timings.new
+    timings.start_prompt(1,0)
+    timings.gone = check
+    assert_raises(Citron::PromptCache::Cancelled) { timings.advance_prompt(1) }
+    assert_raises(Citron::PromptCache::Cancelled) { timings.record_token }
+    ours.close
+    assert check.call
+    @server.stop
+    assert @server.send(:gone_check,Request.new).call
   end
 
   def test_requests_without_a_seed_sample_with_their_own

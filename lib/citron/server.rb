@@ -20,8 +20,36 @@ module Citron
       end
     end
 
+    # One generation at a time, first come, first served. A request whose client has
+    # gone (gone.call) leaves the line without a turn.
+    class Line
+      def initialize
+        @lock, @moved, @tickets = Mutex.new, ConditionVariable.new, []
+      end
+
+      def size = @lock.synchronize { @tickets.size }
+      def locked? = size.positive?
+
+      def synchronize(gone = nil)
+        ticket = Object.new
+        @lock.synchronize { @tickets << ticket }
+        loop do
+          raise PromptCache::Cancelled if gone&.call
+          break if @lock.synchronize { @tickets.first.equal?(ticket) || (@moved.wait(@lock, 0.5); @tickets.first.equal?(ticket)) }
+        end
+        yield
+      ensure
+        @lock.synchronize do
+          @tickets.delete(ticket)
+          @moved.broadcast
+        end
+      end
+    end
+
     class Timings
       attr_reader :predicted_n
+      # Tells whether the client has gone, which cancels the generation.
+      attr_accessor :gone
       # Called with llama.cpp's prompt_progress fields during prefill.
       attr_accessor :on_progress
 
@@ -34,6 +62,7 @@ module Citron
       end
 
       def advance_prompt(n)
+        raise PromptCache::Cancelled if @gone&.call
         @processed += n
         report_progress
       end
@@ -50,6 +79,7 @@ module Citron
       end
 
       def record_token
+        raise PromptCache::Cancelled if @gone&.call
         @predicted_n += 1
         @last_token = clock
       end
@@ -206,7 +236,7 @@ module Citron
       @cache_options = {looped: looped, langfix: langfix, gpu_index: gpu_index, sessions: cache_sessions, ram_mib: cache_ram,
                         storage: cache_storage}
       @pacer = PrefillPacer.new
-      @slot = Mutex.new
+      @slot = Line.new
       @created = Time.now.to_i
       if config
         @models, @idle_minutes = ServedModel.config(config)
@@ -231,6 +261,9 @@ module Citron
       warn format('citron: loaded %s in %.1f s', model.name, clock-started)
     end
 
+    # Cancel every request, waiting ones too. Safe in a signal handler.
+    def stop = @stopping = true
+
     def close
       @idle&.kill
       @cache&.close
@@ -243,6 +276,11 @@ module Citron
           'webmanifest'=>'application/manifest+json', 'mjs'=>'application/javascript', 'wasm'=>'application/wasm'))
       %w[/v1 /props /slots /health /tools /completion /tokenize /detokenize /apply-template].each do |prefix|
         server.mount_proc(prefix) { |req,res| handle(req,res) }
+      end
+      app = self
+      server.define_singleton_method(:shutdown) do
+        app.stop
+        super()
       end
       server
     end
@@ -270,13 +308,13 @@ module Citron
                  data = JSON.parse(req.body.to_s)
                  raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
                  model = resolve(data['model']) or return error(res, 404, 'Unknown model', 'model_not_found')
-                 return completion(res, model, data, route == '/v1/chat/completions', req['x-conversation-id'])
+                 return completion(res, model, data, route == '/v1/chat/completions', req['x-conversation-id'], gone_check(req))
                when '/completion', '/tokenize', '/detokenize', '/apply-template', '/v1/chat/completions/input_tokens'
                  return error(res, 405, 'Use POST') unless method == 'POST'
                  data = JSON.parse(req.body.to_s)
                  raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
                  model = resolve(data['model']) or return error(res, 404, 'Unknown model', 'model_not_found')
-                 return completion(res, model, data, false, nil, native: true) if route == '/completion'
+                 return completion(res, model, data, false, nil, gone_check(req), native: true) if route == '/completion'
                  return res.body = JSON.generate(text_tool(route, model, data.compact))
                when '/v1/messages', '/v1/messages/count_tokens'
                  return error(res, 405, 'Use POST', anthropic: true) unless method == 'POST'
@@ -284,12 +322,14 @@ module Citron
                  raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
                  model = resolve(data['model']) or return error(res, 404, "Unknown model #{data['model']}", anthropic: true)
                  return count_tokens(res, model, data) if route.end_with?('/count_tokens')
-                 return completion(res, model, Anthropic.chat_request(data), true, req['x-conversation-id'],
+                 return completion(res, model, Anthropic.chat_request(data), true, req['x-conversation-id'], gone_check(req),
                                    anthropic: {omit_thinking: Anthropic.omit_thinking?(data)})
                else return error(res, 404, 'Unknown endpoint')
                end
       return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
       res.body = JSON.generate(result)
+    rescue PromptCache::Cancelled
+      error(res, 503, 'The request was cancelled', anthropic: anthropic)
     rescue JSON::ParserError
       error(res, 400, 'Invalid JSON', anthropic: anthropic)
     rescue ContextOverflow => e
@@ -303,6 +343,23 @@ module Citron
     end
 
     private
+
+    # Whether the client of a request has closed its connection, or the server is
+    # stopping. A closed connection reads as an end of file.
+    def gone_check(req)
+      socket = req.instance_variable_get(:@socket)
+      lambda do
+        return true if @stopping
+        return false unless socket.is_a?(BasicSocket)
+        begin
+          [nil, ''].include?(socket.recv_nonblock(1, Socket::MSG_PEEK, exception: false))
+        rescue SystemCallError
+          true
+        rescue IOError
+          socket.closed?   # otherwise more data than the request is buffered
+        end
+      end
+    end
 
     # Digests are compared, so that the time taken says nothing about a key.
     def authorized?(req)
@@ -495,7 +552,7 @@ module Citron
 
     # anthropic: reply options for /v1/messages (data is already a chat request).
     # native: llama-server's own /completion, whose reply has another shape.
-    def completion(res, model, data, chat, conversation_id, anthropic: nil, native: false)
+    def completion(res, model, data, chat, conversation_id, gone, anthropic: nil, native: false)
       data = data.compact   # null means unset
       check_fields(data)
       stream = data.fetch('stream',false)
@@ -542,8 +599,9 @@ module Citron
       reuse = data.fetch('cache_prompt',true)
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
       timings = Timings.new
+      timings.gone = gone
       generate = proc do |&emit|
-        @slot.synchronize do
+        @slot.synchronize(gone) do
           activate(model, sampling, ids)
           reason, usage = run_completion(model, timings, ids, limit, seed, sampling, stops, conversation, chat && conversation.thinking?(sampling), reuse, cache_key, budget, &emit)
           @last_used = clock
