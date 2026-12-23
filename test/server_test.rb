@@ -211,6 +211,28 @@ class ServerTest < Minitest::Test
     assert_includes text.(false),'<think>new</think>d'
   end
 
+  def test_continues_an_unfinished_answer
+    high, off = %w[high off].map { |effort| Citron::Sampling.new(reasoning:effort) }
+    text = lambda do |sampling,last|
+      chat = Citron::Chat.new([{'role'=>'user','content'=>'a'},last && {'role'=>'assistant',**last}].compact,[],'auto',resume:!last.nil?)
+      [chat.prompt(sampling).tr("\xFF\xFE".b,''.b), chat.thinking?(sampling)]
+    end
+    start = text.(high,nil).first
+    assert_equal [start+'Let me ',true],text.(high,{'reasoning_content'=>'Let me ','content'=>''})
+    assert_equal [start+'ok</think>The ',false],text.(high,{'reasoning_content'=>'ok','content'=>'The '})
+    assert_equal [text.(off,nil).first+'The ',false],text.(off,{'content'=>[{'type'=>'text','text'=>'The '}]})
+    assert_equal text.(high,nil),text.(high,{'content'=>''})
+    assert_equal text.(off,nil),text.(off,{'content'=>''})
+
+    user = {role:'user',content:'a'}
+    ask = ->(messages,**more) { request({messages:messages,max_tokens:1,continue_final_message:true,add_generation_prompt:false,**more}).first }
+    assert_equal 200,ask.([user,{role:'assistant',content:'The'}])
+    assert_equal 400,ask.([user])
+    assert_equal 400,ask.([user,{role:'assistant',content:'',tool_calls:[{}]}])
+    assert_equal 400,ask.([user,{role:'assistant',content:'The'}],add_generation_prompt:true)
+    assert_equal 400,ask.([user],continue_final_message:false)
+  end
+
   def test_message_text_never_becomes_a_delimiter
     specials = [[900,'<|im_start|>',false],[901,'<|im_end|>',false],[902,'<think>',true],[903,'</think>',true]]
     bytes = ->(_, text, parse = true, add = true) do

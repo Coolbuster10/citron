@@ -21,13 +21,22 @@ module Citron
     # images: false when the model cannot see images; their parts (and other
     # attachments) then become a note, so a conversation can go on without them.
     # keep_reasoning: false drops the reasoning before the last user turn.
-    def initialize(messages, tools, choice, images: true, keep_reasoning: true)
+    # resume: the last message is an unfinished answer that the model goes on with.
+    def initialize(messages, tools, choice, images: true, keep_reasoning: true, resume: false)
       @see_images = images
       @keep_reasoning = keep_reasoning
       raise ArgumentError, 'messages must be a nonempty array' unless messages.is_a?(Array) && !messages.empty?
       raise ArgumentError, 'tool_choice must be auto or none' unless %w[auto none].include?(choice)
       raise ArgumentError, 'tools must be an array' unless tools.is_a?(Array)
       @messages = messages
+      if resume
+        *@messages, @unfinished = messages
+        unless @unfinished.is_a?(Hash) && @unfinished['role'] == 'assistant' && Array(@unfinished['tool_calls']).empty?
+          raise ArgumentError, 'continue_final_message needs an assistant message without tool calls at the end'
+        end
+        # Nothing written yet: an ordinary answer.
+        @unfinished = nil if @unfinished.values_at('reasoning_content','content').all? { |part| unfinished_text(part).empty? }
+      end
       @tools = choice == 'none' ? [] : tools
       @schemas = @tools.to_h do |tool|
         f = tool['function'] if tool.is_a?(Hash) && tool['type'] == 'function'
@@ -80,7 +89,18 @@ module Citron
         end
         "<|im_start|>#{role}\n#{content}<|im_end|>\n"
       end
-      sampling.format_prompt(header + "<|im_end|>\n" + turns.join)
+      text = sampling.format_prompt(header + "<|im_end|>\n" + turns.join)
+      return text unless @unfinished
+      # Exactly as it was generated, so that the cached tokens match.
+      reasoning, content = %w[reasoning_content content].map { |key| unfinished_text(@unfinished[key]) }
+      text = text.delete_suffix('</think>') + plain(reasoning)
+      content.empty? ? text : text + '</think>' + plain(content)
+    end
+
+    # Whether generation starts inside the reasoning.
+    def thinking?(sampling)
+      return !sampling.reasoning_off? unless @unfinished
+      unfinished_text(@unfinished['content']).empty?
     end
 
     # The tokens of a prompt rendered by #prompt. As llama.cpp does, the text of
@@ -164,6 +184,11 @@ module Citron
     end
 
     private
+
+    def unfinished_text(content)
+      content = content.map { |part| part.is_a?(Hash) && part['type'] == 'text' ? part['text'] : nil }.then { |t| t.all? ? t.join : nil } if content.is_a?(Array)
+      checked(content || '')
+    end
 
     def identifier?(s) = s.is_a?(String) && !s.empty? && !s.match?(/[<>\r\n]/)
 

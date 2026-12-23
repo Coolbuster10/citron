@@ -50,6 +50,7 @@ module Citron
     def after_token(id) = id == @end_token ? @answer : self
     def greedy_throughout? = @temperature.zero? && (!@answer || @answer.temperature.zero?)
 
+    def reasoning_off? = @reasoning == 'off'
     def penalties? = !@presence_penalty.zero? || @repetition_penalty != 1.0
 
     def self.distribution(ids, logits, temp, top_p=1.0, min_p=0.0)

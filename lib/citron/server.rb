@@ -405,8 +405,10 @@ module Citron
     def completion(res, model, data, chat, conversation_id, anthropic: nil)
       data = data.compact   # null means unset
       check_fields(data)
-      if data['continue_final_message'] || data['add_generation_prompt'] == false
-        raise ArgumentError, 'continuing a partial assistant message is unsupported'
+      resume = data.fetch('continue_final_message', false)
+      raise ArgumentError, 'continue_final_message must be boolean' unless [true,false].include?(resume)
+      if data.fetch('add_generation_prompt', !resume) == resume
+        raise ArgumentError, 'exactly one of continue_final_message and add_generation_prompt must be true'
       end
       stream = data.fetch('stream',false)
       raise ArgumentError, 'stream must be boolean' unless [true,false].include?(stream)
@@ -430,7 +432,7 @@ module Citron
       end
       sampling = Sampling.new(reasoning: effort, draft: model.draft, **@sampling_options.merge(options))
       conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), images: model.vision?,
-                              keep_reasoning: kwargs['preserve_thinking'] != false) if chat
+                              keep_reasoning: kwargs['preserve_thinking'] != false, resume: resume) if chat
       text = chat ? conversation.prompt(sampling) : data['prompt']
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
       ids = chat ? prompt_ids(model, text, conversation.images) : Vocab.tokens(model.vocab, text)
@@ -462,7 +464,7 @@ module Citron
       generate = proc do |&emit|
         @slot.synchronize do
           activate(model, sampling, ids)
-          reason, usage = run_completion(model, timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, budget, &emit)
+          reason, usage = run_completion(model, timings, ids, limit, seed, sampling, stops, conversation, chat && conversation.thinking?(sampling), reuse, cache_key, budget, &emit)
           @last_used = clock
           stats = timings.to_h
           warn request_line(base[:id], model, ids.size, stats, @cache.draft_stats)
