@@ -199,7 +199,8 @@ module Citron
           # Everything before this suffix falls out of the drafter's sliding window.
           @drafter.rewind(nil)
         end
-        @target.prefill(ids.slice(pos,stop-pos), pacer: @pacer) do |first,n|
+        # The next slice's first tokens: the last batch reads their n-gram rows ahead.
+        @target.prefill(ids.slice(pos,stop-pos), pacer: @pacer, following: ids.slice(stop,[boundary-stop,SPACING].min)) do |first,n|
           begin
             timings&.advance_prompt(n)
           rescue Cancelled

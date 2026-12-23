@@ -118,14 +118,12 @@ module Citron
           width, mode, jobs = pacer ? pacer.choose(widths, left, longest) : widths.select { |w,_| w > 1 && w <= left }.max_by(&:first)
           break unless width && width > 1 && width <= left
           embedding.write_inputs(active,ids.slice(pos,width))
-          upcoming = ids.slice(pos+width,width)
-          embedding.prefetch(upcoming) if upcoming && upcoming.size > 1
           positions = (pos...pos+width).to_a.pack('L<*')
           active[0...-1].each do |g,_,arena|
             arena[g.position*4,positions.bytesize] = positions
           end
           Qwen4Embedding.write_rope(active[0...-1],rope.append(ids.slice(pos,width)))
-          Compute.check(Compute.run_chain(chain,active.size-1,mode,jobs))
+          embedding.prefetch(ids.slice(pos+width,width)) { Compute.check(Compute.run_chain(chain,active.size-1,mode,jobs)) }
           pacer&.record(width, longest.(mode))
           batches[width] += 1
           if mode == 1 && ENV['CITRON_PROFILE_PROMPT']

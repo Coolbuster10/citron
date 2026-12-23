@@ -6,9 +6,9 @@ class PromptCacheTest < Minitest::Test
   # Model the distinction between position-indexed attention rows and recurrent
   # state, which can rewind only to a saved boundary.
   class Target
-    attr_reader :tokens
+    attr_reader :tokens, :prefills
     def initialize
-      @tokens, @rows = [], []
+      @tokens, @rows, @prefills = [], [], []
     end
     def position = @tokens.size
     def state_bytes = 16
@@ -19,7 +19,8 @@ class PromptCacheTest < Minitest::Test
       @tokens.slice!(n..)
       raise 'wrong attention rows' unless @rows.first(n) == @tokens
     end
-    def prefill(ids, pacer: nil)
+    def prefill(ids, pacer: nil, following: [])
+      @prefills << [position, ids.size, following]
       n = position
       @rows[n,ids.size] = ids
       @tokens.concat(ids)
@@ -269,6 +270,21 @@ class PromptCacheTest < Minitest::Test
       assert_equal edit.size-1,warm(cache,edit)
       assert_equal 0,warm(cache,edit,reuse:false)
     end
+  end
+
+  # Each 8,192-token slice is told the next slice's first tokens, so its last batch
+  # reads their n-gram rows ahead; the last slice stops before the decoded token.
+  def test_slices_pass_the_next_slices_tokens_for_read_ahead
+    target = Target.new
+    cache = Citron::PromptCache.new(nil,nil,32768)
+    ids = (0...20000).to_a
+    Citron::Qwen4Verifier.stub(:open, ->(*, **, &ready) { ready.call(target) }) { warm(cache,ids) }
+    assert_equal [[0,8192],[8192,8192],[16384,3615]], target.prefills.map { _1.first(2) }
+    assert_equal ids[8192,8192], target.prefills[0].last
+    assert_equal ids[16384,3615], target.prefills[1].last
+    assert_empty target.prefills[2].last
+  ensure
+    cache&.close
   end
 
   def test_zero_host_budget_retains_only_live_state
