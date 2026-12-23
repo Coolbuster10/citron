@@ -182,6 +182,7 @@ module Citron
       ui = UI_DIRS.find { |dir| File.file?(File.join(dir, 'index.html')) }
       raise ArgumentError, 'Build the llama.cpp chat UI with rake chat_ui' unless ui
       app = new(path, **options)
+      app.load
       server = app.http(host, port, ui)
       yield server if block_given?
       url_host = host.include?(':') ? "[#{host}]" : host
@@ -215,8 +216,19 @@ module Citron
         @models = [ServedModel.new(path: path, name: model_id, draft: draft, mmproj: mmproj, reasoning: reasoning,
                                    context_size: context_size)]
         @strict = false
-        build_cache(@models.first)   # as before: the GPU state itself loads on the first request
+        build_cache(@models.first)
       end
+    end
+
+    # Load the GPU state of a single --model, so that a listening server is ready to
+    # answer. With --config, a model loads when a request names it.
+    def load
+      return if @strict
+      model = @models.first
+      started = clock
+      sampling = Sampling.new(reasoning: model.reasoning, draft: model.draft, **@sampling_options)
+      @cache.prepare(sampling, [model.end_thinking])
+      warn format('citron: loaded %s in %.1f s', model.name, clock-started)
     end
 
     def close
