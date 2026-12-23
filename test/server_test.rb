@@ -313,6 +313,41 @@ class ServerTest < Minitest::Test
                                            frequency_penalty:0.0, seed:nil, user:'x', id_slot:0, tool_choice:'auto')).first
   end
 
+  def test_thinking_budget_ends_the_reasoning_and_goes_on_with_the_answer
+    @model.end_thinking = 9
+    prompts = []
+    turns = [[1,2,3,4],[5,6]]
+    generate = lambda do |ids, limit, reuse:, timings:, **, &emit|
+      prompts << [ids,limit,reuse]
+      timings&.start_prompt(ids.size,0)
+      timings&.finish_prompt
+      turns.fetch(prompts.size-1).each(&emit)
+    end
+    ask = lambda do |budget|
+      prompts.clear
+      Citron::Vocab.stub(:tokens,[11,12]) do
+        Citron::Vocab.stub(:piece,->(_,id) { id.to_s }) do
+          @cache.stub(:generate,generate) do
+            res = Response.new(200)
+            data = {messages:[{role:'user',content:'x'}], chat_template_kwargs:{enable_thinking:true}, max_tokens:8,
+                    cache_prompt:false, thinking_budget_tokens:budget}
+            @server.handle(Request.new('/v1/chat/completions','POST',JSON.generate(data)),res)
+            JSON.parse(res.body)
+          end
+        end
+      end
+    end
+    reply = ask.call(2)
+    prompt = prompts[0][0]
+    assert_equal ['12','56'],reply['choices'][0]['message'].values_at('reasoning_content','content')
+    assert_equal [[prompt,8,false],[prompt+[1,2,9],5,true]],prompts
+    assert_equal 5,reply['usage']['completion_tokens']
+    assert_equal '1234',ask.call(-1)['choices'][0]['message']['reasoning_content']
+    assert_equal '1234',ask.call(5)['choices'][0]['message']['reasoning_content']
+    assert_equal '1234',ask.call(0)['choices'][0]['message']['content']
+    assert_equal [[prompt+[9],8,false]],prompts
+  end
+
   def test_requests_without_a_seed_sample_with_their_own
     @server.instance_variable_set(:@seed, nil)
     seeds = Array.new(4) do

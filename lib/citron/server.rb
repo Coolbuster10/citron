@@ -150,7 +150,7 @@ module Citron
     # honor is refused, so that a client never believes it had an effect.
     REQUEST_FIELDS = (SAMPLE_FIELDS + %w[
       model messages prompt tools tool_choice chat_template_kwargs reasoning_effort continue_final_message
-      add_generation_prompt repeat_penalty seed stop max_tokens max_completion_tokens n_predict cache_prompt
+      add_generation_prompt thinking_budget_tokens repeat_penalty seed stop max_tokens max_completion_tokens n_predict cache_prompt
       prompt_cache_key stream stream_options timings_per_token return_progress]).freeze
     # Fields that cannot change an answer here: labels for hosted services, the choice
     # of a slot (there is one), extra diagnostics in the reply, the interval of idle
@@ -444,6 +444,8 @@ module Citron
       # Without --seed or a seed in the request, each request samples with its own.
       seed = data.fetch('seed') { @seed || SecureRandom.random_number(1 << 31) }
       raise ArgumentError, 'seed must be an integer' unless seed.is_a?(Integer)
+      budget = data.fetch('thinking_budget_tokens', -1)
+      raise ArgumentError, 'thinking_budget_tokens must be an integer of at least -1' unless budget.is_a?(Integer) && budget >= -1
       stops = data['stop'] || []
       stops = [stops] if stops.is_a?(String)
       raise ArgumentError, 'stop expects up to four nonempty strings' unless stops.is_a?(Array) && stops.size <= 4 && stops.all? { |s| s.is_a?(String) && !s.empty? }
@@ -460,7 +462,7 @@ module Citron
       generate = proc do |&emit|
         @slot.synchronize do
           activate(model, sampling, ids)
-          reason, usage = run_completion(model, timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
+          reason, usage = run_completion(model, timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, budget, &emit)
           @last_used = clock
           stats = timings.to_h
           warn request_line(base[:id], model, ids.size, stats, @cache.draft_stats)
@@ -575,15 +577,22 @@ module Citron
       ids.flat_map { |id| id == Images::TOKEN ? expanded.shift : id }
     end
 
-    def run_completion(model, timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key)
+    def run_completion(model, timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, budget = -1)
+      if thinking && budget.zero?
+        ids += [model.end_thinking]
+        thinking = false
+      end
       field = thinking ? :reasoning_content : :content
       emit = proc { |s| yield field,s }
       output = Output.new(stops, &emit)
       call_bytes = nil
       calls = 0
+      generated = []
+      cached = nil
       reason = catch(:stop) do
-        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings) do |id|
+        accept = lambda do |id|
           timings.record_token
+          generated << id
           if call_bytes && id == model.tool_end
             body = call_bytes.force_encoding('UTF-8').scrub
             if (call = conversation.parse_call(body))
@@ -611,6 +620,22 @@ module Citron
             throw :stop, 'stop' unless output.write(Vocab.piece(model.vocab,id))
           end
         end
+        settings = {sampling: sampling, seed: seed, key: cache_key}
+        spent = catch(:budget) do
+          @cache.generate(ids, limit, reuse: reuse, timings: timings, **settings) do |id|
+            accept.call(id)
+            throw :budget, true if thinking && generated.size == budget
+          end
+          false
+        end
+        cached = @cache.cached_tokens
+        # The thinking budget is spent: end the reasoning and go on with the answer. The
+        # cache still holds what was generated, so only a short tail is evaluated again.
+        if spent && generated.size < limit
+          accept.call(model.end_thinking)
+          left = limit - generated.size
+          @cache.generate(ids + generated, left, reuse: true, timings: nil, **settings, &accept) if left.positive?
+        end
         throw :stop, 'stop' if call_bytes && !output.write('<tool_call>'.b + call_bytes)
         output.finish
         if timings.predicted_n == limit
@@ -621,7 +646,7 @@ module Citron
           'stop'
         end
       end
-      [reason, {prompt_tokens: ids.size, prompt_tokens_details: {cached_tokens: @cache.cached_tokens},
+      [reason, {prompt_tokens: ids.size, prompt_tokens_details: {cached_tokens: cached || @cache.cached_tokens},
                 completion_tokens: timings.predicted_n, total_tokens: ids.size + timings.predicted_n}]
     end
   end
