@@ -9,6 +9,16 @@ require_relative 'anthropic'
 
 module Citron
   class Server
+    # Reported as llama-server does, so that clients can shorten the conversation.
+    class ContextOverflow < ArgumentError
+      attr_reader :fields
+
+      def initialize(tokens, capacity)
+        @fields = {type: 'exceed_context_size_error', n_prompt_tokens: tokens, n_ctx: capacity}
+        super("the prompt of #{tokens} tokens exceeds the available context size of #{capacity} tokens")
+      end
+    end
+
     class Timings
       attr_reader :predicted_n
       # Called with llama.cpp's prompt_progress fields during prefill.
@@ -214,7 +224,7 @@ module Citron
       server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
         DirectoryIndex: ['index.html'], MimeTypes: WEBrick::HTTPUtils::DefaultMimeTypes.merge(
           'webmanifest'=>'application/manifest+json', 'mjs'=>'application/javascript', 'wasm'=>'application/wasm'))
-      %w[/v1 /props /slots /health /tools].each do |prefix|
+      %w[/v1 /props /slots /health /tools /completion /tokenize /detokenize /apply-template].each do |prefix|
         server.mount_proc(prefix) { |req,res| handle(req,res) }
       end
       server
@@ -241,6 +251,13 @@ module Citron
                  raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
                  model = resolve(data['model']) or return error(res, 404, 'Unknown model', 'model_not_found')
                  return completion(res, model, data, route == '/v1/chat/completions', req['x-conversation-id'])
+               when '/completion', '/tokenize', '/detokenize', '/apply-template', '/v1/chat/completions/input_tokens'
+                 return error(res, 405, 'Use POST') unless method == 'POST'
+                 data = JSON.parse(req.body.to_s)
+                 raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
+                 model = resolve(data['model']) or return error(res, 404, 'Unknown model', 'model_not_found')
+                 return completion(res, model, data, false, nil, native: true) if route == '/completion'
+                 return res.body = JSON.generate(text_tool(route, model, data.compact))
                when '/v1/messages', '/v1/messages/count_tokens'
                  return error(res, 405, 'Use POST', anthropic: true) unless method == 'POST'
                  data = JSON.parse(req.body.to_s)
@@ -255,6 +272,9 @@ module Citron
       res.body = JSON.generate(result)
     rescue JSON::ParserError
       error(res, 400, 'Invalid JSON', anthropic: anthropic)
+    rescue ContextOverflow => e
+      error(res, 400, e.message, anthropic: anthropic)
+      res.body = JSON.generate(error: {message: e.message, code: 400, **e.fields}) unless anthropic
     rescue ArgumentError => e
       error(res, 400, e.message, anthropic: anthropic)
     rescue StandardError => e
@@ -391,6 +411,51 @@ module Citron
       res.body = JSON.generate(error: {message: message, type: status == 500 ? 'server_error' : 'invalid_request_error', code: code})
     end
 
+    # llama-server's helpers around a prompt, none of which needs the GPU state.
+    def text_tool(route, model, data)
+      case route
+      when '/tokenize'
+        text = data['content']
+        raise ArgumentError, 'expected text content' unless text.is_a?(String)
+        special, parse = data.fetch('add_special', false), data.fetch('parse_special', true)
+        raise ArgumentError, 'with_pieces is not supported by Citron' if data['with_pieces']
+        {tokens: text.empty? && !special ? [] : Vocab.tokens(model.vocab, text, parse, special)}
+      when '/detokenize'
+        ids = data['tokens']
+        size = model.gguf.tensors.fetch('token_embd.weight').dims.last
+        raise ArgumentError, 'expected an array of token ids' unless ids.is_a?(Array) && ids.all? { |id| id.is_a?(Integer) && id.between?(0, size-1) }
+        special = model.specials.to_h { |id, text, _| [id, text] }
+        {content: ids.map { |id| (special[id] || Vocab.piece(model.vocab, id)).b }.join.force_encoding('UTF-8').scrub}
+      else
+        bare = data['add_generation_prompt'] == false && !data['continue_final_message']
+        conversation, sampling = chat_request(model, bare ? data.except('add_generation_prompt') : data)
+        text = conversation.prompt(sampling)
+        text = text[0, text.rindex("<|im_start|>assistant\n".b)] if bare
+        return {prompt: Chat.unmarked(text)} if route == '/apply-template'
+        {object: 'response.input_tokens', input_tokens: prompt_ids(model, text, conversation.images).size}
+      end
+    end
+
+    # The conversation of a chat request and its sampling settings.
+    def chat_request(model, data, options = {})
+      kwargs = data.fetch('chat_template_kwargs', {})
+      raise ArgumentError, 'expected a chat_template_kwargs object' unless kwargs.is_a?(Hash)
+      unknown = kwargs.compact.keys - TEMPLATE_FIELDS
+      raise ArgumentError, "chat_template_kwargs #{unknown.join(', ')} not supported by Citron" unless unknown.empty?
+      effort = model.reasoning
+      effort = kwargs['enable_thinking'] ? 'high' : 'off' if kwargs.key?('enable_thinking')
+      effort = effort_level(kwargs['reasoning_effort']) if kwargs['reasoning_effort']
+      effort = effort_level(data['reasoning_effort']) if data['reasoning_effort']
+      resume = data.fetch('continue_final_message', false)
+      raise ArgumentError, 'continue_final_message must be boolean' unless [true,false].include?(resume)
+      if data.fetch('add_generation_prompt', !resume) == resume
+        raise ArgumentError, 'exactly one of continue_final_message and add_generation_prompt must be true'
+      end
+      [Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), images: model.vision?,
+                keep_reasoning: kwargs['preserve_thinking'] != false, resume: resume),
+       Sampling.new(reasoning: effort, draft: model.draft, **@sampling_options.merge(options))]
+    end
+
     # Refuse the settings of a generation request that would have no effect.
     def check_fields(data)
       data.each do |name, value|
@@ -402,16 +467,13 @@ module Citron
     end
 
     # anthropic: reply options for /v1/messages (data is already a chat request).
-    def completion(res, model, data, chat, conversation_id, anthropic: nil)
+    # native: llama-server's own /completion, whose reply has another shape.
+    def completion(res, model, data, chat, conversation_id, anthropic: nil, native: false)
       data = data.compact   # null means unset
       check_fields(data)
-      resume = data.fetch('continue_final_message', false)
-      raise ArgumentError, 'continue_final_message must be boolean' unless [true,false].include?(resume)
-      if data.fetch('add_generation_prompt', !resume) == resume
-        raise ArgumentError, 'exactly one of continue_final_message and add_generation_prompt must be true'
-      end
       stream = data.fetch('stream',false)
       raise ArgumentError, 'stream must be boolean' unless [true,false].include?(stream)
+      raise ArgumentError, 'stream is not supported on /completion, use /v1/completions' if stream && native
       live_timings = data.fetch('timings_per_token', false)
       raise ArgumentError, 'timings_per_token must be boolean' unless [true,false].include?(live_timings)
       progress = data.fetch('return_progress', false)
@@ -421,23 +483,15 @@ module Citron
       raise ArgumentError, 'sampling parameters must be numeric' unless options.values.all? { |v| v.is_a?(Numeric) }
       raise ArgumentError, 'top_k must be an integer' if options.key?(:top_k) && !options[:top_k].is_a?(Integer)
       if chat
-        kwargs = data.fetch('chat_template_kwargs', {})
-        raise ArgumentError, 'expected a chat_template_kwargs object' unless kwargs.is_a?(Hash)
-        unknown = kwargs.compact.keys - TEMPLATE_FIELDS
-        raise ArgumentError, "chat_template_kwargs #{unknown.join(', ')} not supported by Citron" unless unknown.empty?
-        effort = model.reasoning
-        effort = kwargs['enable_thinking'] ? 'high' : 'off' if kwargs.key?('enable_thinking')
-        effort = effort_level(kwargs['reasoning_effort']) if kwargs['reasoning_effort']
-        effort = effort_level(data['reasoning_effort']) if data['reasoning_effort']
+        conversation, sampling = chat_request(model, data, options)
+      else
+        sampling = Sampling.new(draft: model.draft, **@sampling_options.merge(options))
       end
-      sampling = Sampling.new(reasoning: effort, draft: model.draft, **@sampling_options.merge(options))
-      conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), images: model.vision?,
-                              keep_reasoning: kwargs['preserve_thinking'] != false, resume: resume) if chat
       text = chat ? conversation.prompt(sampling) : data['prompt']
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
       ids = chat ? prompt_ids(model, text, conversation.images) : Vocab.tokens(model.vocab, text)
       room = model.capacity - ids.length
-      raise ArgumentError, "prompt has #{ids.length} tokens with a context size of #{model.capacity}" unless room.positive?
+      raise ContextOverflow.new(ids.length, model.capacity) unless room.positive?
       pre_encode = data['n_predict'] == 0 && !data.key?('max_tokens') && !data.key?('max_completion_tokens')
       limit = data.fetch('max_completion_tokens') { data.fetch('max_tokens') { data.fetch('n_predict', @max_output_tokens || room) } }
       limit = room if limit == -1 && !data.key?('max_completion_tokens')
@@ -471,7 +525,13 @@ module Citron
           [reason, usage, stats]
         end
       end
-      if anthropic
+      if native
+        content = +''
+        reason, usage, stats = generate.call { |_, value| content << value }
+        res.body = JSON.generate(content: content, stop: true, stop_type: reason == 'length' ? 'limit' : 'eos', id_slot: 0, model: model.name,
+                                 tokens_predicted: stats[:predicted_n], tokens_evaluated: usage[:prompt_tokens],
+                                 tokens_cached: stats[:cache_n], timings: stats)
+      elsif anthropic
         anthropic_response(res, base[:id], model, stream, ids.size, generate, **anthropic)
       elsif stream
         stream_response(res, base, chat, stream_options['include_usage'], live_timings && timings, generate,

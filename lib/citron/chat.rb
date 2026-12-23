@@ -103,6 +103,9 @@ module Citron
       unfinished_text(@unfinished['content']).empty?
     end
 
+    # A rendered prompt without the marks around message text.
+    def self.unmarked(text) = text.delete(OPEN + CLOSE).force_encoding(Encoding::UTF_8)
+
     # The tokens of a prompt rendered by #prompt. As llama.cpp does, the text of
     # special tokens (SPECIALS, from Vocab.specials) is matched first, longest
     # first, and the text between them is tokenized as ordinary text. Within

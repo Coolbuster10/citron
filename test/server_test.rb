@@ -370,6 +370,37 @@ class ServerTest < Minitest::Test
     assert_equal [[prompt+[9],8,false]],prompts
   end
 
+  def test_prompt_helpers
+    tensors = {'token_embd.weight'=>Struct.new(:dims).new([4,20])}
+    @model.gguf = Struct.new(:metadata,:tensors).new({},tensors)
+    @model.specials = [[3,'<think>',false]]
+    pieces = %w[a b c].push('')
+    assert_equal({'tokens'=>[11,12]},JSON.parse(request({content:'x',add_special:false},'/tokenize').last))
+    assert_equal({'tokens'=>[]},JSON.parse(request({content:''},'/tokenize').last))
+    assert_equal({'content'=>'ab<think>'},JSON.parse(request({tokens:[0,1,3]},'/detokenize',pieces:pieces).last))
+    [[20],[-1],['x'],nil].each { |tokens| assert_equal 400,request({tokens:tokens},'/detokenize').first }
+
+    chat = {messages:[{role:'user',content:'hi'}],chat_template_kwargs:{enable_thinking:true}}
+    prompt = ->(**more) { JSON.parse(request(chat.merge(more),'/apply-template').last).fetch('prompt') }
+    assert prompt.().end_with?("user\nhi<|im_end|>\n<|im_start|>assistant\n<think>")
+    assert prompt.(add_generation_prompt:false).end_with?("user\nhi<|im_end|>\n")
+    status,body = request(chat,'/v1/chat/completions/input_tokens')
+    assert_equal [200,'response.input_tokens',true],[status,JSON.parse(body)['object'],JSON.parse(body)['input_tokens'].positive?]
+  end
+
+  def test_native_completion
+    status,body = request({prompt:'x',n_predict:2,temperature:0.0,stream:false},'/completion',pieces:%w[a b])
+    reply = JSON.parse(body)
+    assert_equal [200,'ab',true,'limit',2],[status,*reply.values_at('content','stop','stop_type','tokens_predicted')]
+    assert_equal 400,request({prompt:'x',stream:true},'/completion').first
+  end
+
+  def test_a_prompt_beyond_the_context_is_named
+    @model.capacity = 2
+    status,body = request({prompt:'x'},'/v1/completions')
+    assert_equal [400,'exceed_context_size_error',2,2],[status,*JSON.parse(body)['error'].values_at('type','n_prompt_tokens','n_ctx')]
+  end
+
   def test_requests_without_a_seed_sample_with_their_own
     @server.instance_variable_set(:@seed, nil)
     seeds = Array.new(4) do
