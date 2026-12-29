@@ -47,7 +47,24 @@ module Citron
       self
     end
 
-    def after_token(id) = id == @end_token ? @answer : self
+    def after_token(id)
+      following = id == @end_token ? @answer : self
+      return following unless @rule
+      # Not allowed: a draft that the target will refuse, or a call that ended early.
+      rule = @rule.after(id) || (id == @rule.last ? @outside : @rule)
+      rule.equal?(@rule) && following.equal?(self) ? self : following.with_rule(rule, @outside)
+    end
+
+    # rule: a ToolRule, which keeps the model from writing tool calls that cannot be run.
+    def with_rule(rule, outside = rule) = dup.tap { |copy| copy.follow(rule, outside) }
+
+    protected def follow(rule, outside) = (@rule, @outside = rule, outside)
+
+    # To write something again that came out wrong, which without chance would come out the same.
+    def loosened
+      return self unless @temperature.zero?
+      dup.tap { |copy| copy.instance_variable_set(:@temperature, 1.0) }
+    end
     def greedy_throughout? = @temperature.zero? && (!@answer || @answer.temperature.zero?)
 
     def reasoning_off? = @reasoning == 'off'
@@ -70,7 +87,13 @@ module Citron
     end
 
     def target(row)
-      ids, logits = row.unpack('L<e'*(row.bytesize/8)).each_slice(2).first(@top_k).transpose
+      pairs = row.unpack('L<e'*(row.bytesize/8)).each_slice(2)
+      if @rule&.inside?
+        pairs = pairs.select { |id, logit| logit.finite? && @rule.after(id) }
+        # The call ends here, unusable. The server then has it written again; a guess could be a call that nobody meant.
+        return {@rule.last=>1.0} if pairs.empty?
+      end
+      ids, logits = pairs.first(@top_k).transpose
       Sampling.distribution(ids,logits,@temperature,@top_p,@min_p)
     end
 

@@ -542,6 +542,64 @@ class ServerTest < Minitest::Test
     end
   end
 
+  # Tokens: 0 <tool_call>, 1 </tool_call>, 2 the end, 3 a whole call, 4 a broken one, 5 text.
+  def rewriting(*rounds, stream: true, limit: 100)
+    @model.tool_start, @model.tool_end = 0, 1
+    pieces = ['', '', '', "\n<function=run>\n<parameter=script>\nreturn \"a\\n\";\n</parameter>\n</function>\n", "\n<function=run>\n<parameter=script>\nreturn 1", 'Now:']
+    tools = [{type: 'function', function: {name: 'run', parameters: {type: 'object', properties: {script: {type: 'string'}}, required: ['script']}}}]
+    asked = []
+    generate = lambda do |ids, left, timings:, sampling:, seed:, reuse:, **, &emit|
+      asked << [ids.drop(2), left, seed, reuse, sampling]
+      timings&.start_prompt(ids.size, 0)
+      timings&.finish_prompt
+      rounds.fetch(asked.size - 1).first(left).each(&emit)
+    end
+    body = nil
+    Citron::Vocab.stub(:tokens, [11, 12]) do
+      Citron::Vocab.stub(:piece, ->(_, i) { pieces.fetch(i) }) do
+        @cache.stub(:generate, generate) do
+          res = Response.new(200)
+          capture_io do
+            @server.handle(Request.new('/v1/chat/completions', 'POST', JSON.generate(messages: [{role: 'user', content: 'Go'}], tools: tools, stream: stream, max_tokens: limit)), res)
+            res.body.call(io = StringIO.new) if stream
+            body = stream ? io.string : res.body
+          end
+        end
+      end
+    end
+    events = stream ? body.scan(/^data: (\{.*\})$/).flatten.map { |l| JSON.parse(l) } : [JSON.parse(body)]
+    [events, asked, body]
+  end
+
+  def test_a_call_that_cannot_be_run_is_written_again
+    [[[5, 0, 4, 1], [3, 1]], [[5, 0, 4], [4, 1], [3, 1]]].each do |rounds|
+      events, asked, body = rewriting(*rounds)
+      calls = events.flat_map { |e| e.dig('choices', 0, 'delta', 'tool_calls') || [] }
+      assert_equal [{'script' => "return \"a\\n\";"}], calls.map { |c| JSON.parse(c.dig('function', 'arguments')) }
+      assert_equal 'tool_calls', events.last.dig('choices', 0, 'finish_reason')
+      assert_equal 'Now:', events.map { |e| e.dig('choices', 0, 'delta', 'content').to_s }.join
+      refute_match(/<function|return 1/, body)
+      assert_equal [[5, 0]] * (rounds.size - 1), asked.drop(1).map(&:first)
+      assert_equal asked.size, asked.map { |a| a[2] }.uniq.size
+      assert_equal [true], asked.drop(1).map { |a| a[3] }.uniq
+    end
+  end
+
+  def test_after_three_unusable_calls_there_is_a_clear_error
+    [true, false].each do |stream|
+      events, asked, body = rewriting([5, 0, 4, 1], [4, 1], [4, 1], stream: stream)
+      assert_equal 3, asked.size
+      assert_match(/wrote a call that cannot be run, three times/, events.last.dig('error', 'message'))
+      refute_match(/<function|return 1/, body)
+    end
+  end
+
+  def test_a_call_cut_off_by_the_limit_is_not_shown
+    events, asked, body = rewriting([5, 0, 4], limit: 3)
+    assert_equal [1, 'length'], [asked.size, events.last.dig('choices', 0, 'finish_reason')]
+    refute_match(/<function|return 1/, body)
+  end
+
   # OpenCode and Pi send several tool calls in one turn, with long arguments.
   def test_streams_parallel_tool_calls_with_long_arguments
     @model.tool_start, @model.tool_end = 0, 2

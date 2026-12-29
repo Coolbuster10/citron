@@ -2,6 +2,7 @@ require 'json'
 require 'securerandom'
 require_relative 'sampling'
 require_relative 'image_fetch'
+require_relative 'tool_rule'
 
 module Citron
   # Text turns, images and function calls in the Qwen4 GGUF chat template.
@@ -45,6 +46,11 @@ module Citron
         raise ArgumentError, 'expected function parameters schema' unless params.is_a?(Hash) && params.fetch('properties',{}).is_a?(Hash)
         [f['name'],params.fetch('properties',{})]
       end
+    end
+
+    # What a tool call may look like, or nil without tools. first, last: the tokens around a call.
+    def rule(vocab, first, last)
+      ToolRule.new(vocab, @tools.to_h { |tool| [tool['function']['name'], tool['function']['parameters'] || {}] }, first, last) unless @tools.empty?
     end
 
     def prompt(sampling)

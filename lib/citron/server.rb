@@ -184,6 +184,13 @@ module Citron
       def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     end
 
+    # How often a tool call that nobody could run is written again.
+    REWRITES = 2
+
+    class UnusableCall < StandardError
+      def initialize(message = 'The model tried to use a tool, but wrote a call that cannot be run, three times in a row. Nothing was run. Ask it to try again.') = super
+    end
+
     UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.expand_path("../../#{p}", __dir__) }.freeze
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
 
@@ -482,6 +489,7 @@ module Citron
     # What a client is told when generation fails. GPU faults (a lost device or unusable
     # output) are named, since the server has already rebuilt and the request can be retried.
     def failure_message(error)
+      return error.message if error.is_a?(UnusableCall)
       return 'Inference failed' unless error.is_a?(Compute::DeviceLost)
       "GPU fault during generation (#{error.message}); the server rebuilt its GPU state, retry the request"
     end
@@ -732,7 +740,8 @@ module Citron
       field = thinking ? :reasoning_content : :content
       emit = proc { |s| yield field,s }
       output = Output.new(stops, &emit)
-      call_bytes = nil
+      call_bytes = call_start = nil
+      rewrites = 0
       calls = 0
       generated = []
       cached = nil
@@ -745,8 +754,9 @@ module Citron
             if (call = conversation.parse_call(body))
               yield :tool_calls, [call.merge(index: calls)]
               calls += 1
+              rewrites = 0
             else
-              throw :stop, 'stop' unless output.write("<tool_call>#{body}</tool_call>")
+              throw :again, :rewrite
             end
             call_bytes = nil
           elsif call_bytes
@@ -758,6 +768,7 @@ module Citron
             field, thinking = :content, false
             output = Output.new(stops, &emit)
             call_bytes = +''.b
+            call_start = generated.size
           elsif thinking && id == model.end_thinking
             output.finish
             field = :content
@@ -767,25 +778,37 @@ module Citron
             throw :stop, 'stop' unless output.write(Vocab.piece(model.vocab,id))
           end
         end
-        settings = {sampling: sampling, seed: seed, key: cache_key}
-        spent = catch(:budget) do
-          @cache.generate(ids, limit, reuse: reuse, timings: timings, **settings) do |id|
-            accept.call(id)
-            throw :budget, true if thinking && generated.size == budget
+        rule = conversation&.rule(model.vocab, model.tool_start, model.tool_end)
+        settings = {sampling: rule ? sampling.with_rule(rule) : sampling, seed: seed, key: cache_key}
+        reading = {reuse: reuse, timings: timings}
+        loop do
+          event = catch(:again) do
+            @cache.generate(ids + generated, limit - timings.predicted_n.to_i, **reading, **settings) do |id|
+              accept.call(id)
+              throw :again, :budget if thinking && generated.size == budget
+            end
+            :rewrite if call_bytes
           end
-          false
+          cached ||= @cache.cached_tokens
+          break if event.nil? || timings.predicted_n >= limit
+          # Go on from a changed text. The cache still holds what was generated, so only a short tail is evaluated again.
+          reading = {reuse: true, timings: nil}
+          if event == :budget
+            # The thinking budget is spent: end the reasoning and go on with the answer.
+            accept.call(model.end_thinking)
+            break if timings.predicted_n >= limit
+          else
+            # Nobody could run this call. It is written again from its start, and neither shown nor repaired.
+            raise UnusableCall if (rewrites += 1) > REWRITES
+            warn "citron: a tool call could not be used and is written again (#{rewrites} of #{REWRITES})"
+            generated.slice!(call_start..)
+            call_bytes = +''.b
+            settings = settings.merge(seed: seed + rewrites)
+            settings[:sampling] = sampling.loosened.with_rule(rule.after(model.tool_start), rule) if rule
+          end
         end
-        cached = @cache.cached_tokens
-        # The thinking budget is spent: end the reasoning and go on with the answer. The
-        # cache still holds what was generated, so only a short tail is evaluated again.
-        if spent && generated.size < limit
-          accept.call(model.end_thinking)
-          left = limit - generated.size
-          @cache.generate(ids + generated, left, reuse: true, timings: nil, **settings, &accept) if left.positive?
-        end
-        throw :stop, 'stop' if call_bytes && !output.write('<tool_call>'.b + call_bytes)
-        output.finish
-        if timings.predicted_n == limit
+        output.finish unless call_bytes # what is left of a call at the limit is no text for the chat
+        if timings.predicted_n >= limit
           'length'
         elsif calls.positive?
           'tool_calls'
