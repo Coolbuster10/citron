@@ -217,13 +217,12 @@ module Citron
 
     def self.listen(path, host: '127.0.0.1', port: 8080, **options)
       ui = UI_DIRS.find { |dir| File.file?(File.join(dir, 'index.html')) }
-      raise ArgumentError, 'Build the llama.cpp chat UI with rake chat_ui' unless ui
       app = new(path, **options)
       app.load
       server = app.http(host, port, ui)
       yield server if block_given?
       url_host = host.include?(':') ? "[#{host}]" : host
-      warn "Citron chat UI at http://#{url_host}:#{port}/"
+      warn ui ? "Citron chat UI at http://#{url_host}:#{port}/" : "Citron API at http://#{url_host}:#{port}/v1 (for the chat UI: rake chat_ui)"
       server.start
     ensure
       app&.close
@@ -277,6 +276,7 @@ module Citron
       @models.each(&:close)
     end
 
+    # ui: the folder of the chat UI, or nil to serve the API alone.
     def http(host, port, ui)
       server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
         DirectoryIndex: ['index.html'], MimeTypes: WEBrick::HTTPUtils::DefaultMimeTypes.merge(

@@ -1,5 +1,6 @@
 require 'minitest/autorun'
 require 'minitest/mock'
+require 'net/http'
 require 'stringio'
 require 'tmpdir'
 require_relative '../lib/citron/server'
@@ -294,6 +295,19 @@ class ServerTest < Minitest::Test
       assert_equal 'Let me look.', reasoning
       assert_equal '', content
       assert_equal 'tool_calls', finish
+    end
+  end
+
+  def test_the_api_is_served_without_the_chat_ui
+    http = nil
+    capture_io do
+      http = @server.http('127.0.0.1', 0, nil)
+      thread = Thread.new { http.start }
+      get = ->(path) { Net::HTTP.get_response('127.0.0.1', path, http.listeners[0].addr[1]) }
+      assert_equal %w[200 []], [get.('/tools').code, get.('/tools').body]
+      assert_equal '404', get.('/').code
+      http.shutdown
+      thread.join
     end
   end
 

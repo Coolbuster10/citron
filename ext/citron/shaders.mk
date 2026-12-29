@@ -6,7 +6,8 @@ build:
 	mkdir -p $@
 
 LLAMA_SRC = deps/llama.cpp
-all: build/iq-tables.bin build/langfix.bin
+# LangFix is optional (--langfix), and its weights are a Git LFS file of 30 MB. Without the submodule it is left out.
+all: build/iq-tables.bin $(if $(wildcard deps/qwen4-langfix/langfix_v4.pt),build/langfix.bin)
 
 build/langfix.bin: deps/qwen4-langfix/langfix_v4.pt ext/citron/langfix.rb | build
 	ruby ext/citron/langfix.rb $< $@
