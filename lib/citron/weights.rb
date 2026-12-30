@@ -37,6 +37,11 @@ module Citron
       high.pack('S<*')
     end
 
+    def self.check_wide(io, tensor)
+      io.seek(tensor.offset)
+      exact_bf16(read_exact(io, tensor.dims.reduce(:*) * 4), tensor.name)
+    end
+
     def self.load(io, tensor, dest, expand, tile_words: nil)
       io.seek(tensor.offset)
       cols = tensor.dims.first

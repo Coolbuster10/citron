@@ -17,10 +17,14 @@ add_subdirectory("${llama_src}" llama EXCLUDE_FROM_ALL)
 find_package(Vulkan REQUIRED)
 find_package(OpenMP REQUIRED COMPONENTS C)
 
-add_library(citron_native MODULE bindings.c compute.c weights.c vocab.c vision.c
+# llama.cpp's Jinja, without the rest of its common library.
+file(GLOB jinja CONFIGURE_DEPENDS "${llama_src}/common/jinja/*.cpp")
+add_library(citron_native MODULE bindings.c compute.c weights.c vocab.c vision.c template.cpp
+    ${jinja} "${llama_src}/common/json.cpp" "${llama_src}/common/unicode.cpp"
     "${root}/src/compute.c" "${root}/src/compact.c" "${root}/src/weights.c")
-set_target_properties(citron_native PROPERTIES LINKER_LANGUAGE CXX)
+set_target_properties(citron_native PROPERTIES LINKER_LANGUAGE CXX CXX_STANDARD 17)
 target_include_directories(citron_native PRIVATE "${root}/src" "${llama_src}/ggml/src" "${llama_src}/tools/mtmd"
+    "${llama_src}/common" "${llama_src}/vendor"
     "${RUBY_HEADER_DIR}" "${RUBY_ARCH_HEADER_DIR}")
 target_link_libraries(citron_native PRIVATE mtmd llama ggml Vulkan::Vulkan OpenMP::OpenMP_C)
 set_target_properties(citron_native PROPERTIES PREFIX "" SUFFIX ".${RUBY_DLEXT}"

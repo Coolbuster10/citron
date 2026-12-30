@@ -84,7 +84,7 @@ module Citron
     end
 
     def ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:)
-      layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
+      layers = Qwen4Verifier.layers(model)
       embedding = Qwen4Embedding.new(model)
       graphs = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,prompt_tokens:ids.size-1,prompt_cache_layer:layers-1,
                                            ladder:Compute.integrated_gpu?(gpu_index))

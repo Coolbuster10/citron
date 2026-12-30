@@ -58,13 +58,13 @@ module Citron
       unless @tools.empty?
         header << "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
         header << "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
-        @tools.each { |tool| header << "#{plain(JSON.generate(tool))}\n" }
+        @tools.each { |tool| header << "#{plain(Chat.json(tool))}\n" }
         header << "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
         header << "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>"
       end
       @images = []
       last_user = @keep_reasoning ? 0 : @messages.rindex { |msg| msg.is_a?(Hash) && msg['role'] == 'user' } || 0
-      turns = @messages.each_with_index.map do |msg, i|
+      turns = in_order_of_calls(@messages).each_with_index.map do |msg, i|
         raise ArgumentError, 'invalid chat message' unless msg.is_a?(Hash) && %w[system developer user assistant tool].include?(msg['role'])
         role = msg['role'] == 'developer' ? 'system' : msg['role']
         content = msg['content']
@@ -103,10 +103,32 @@ module Citron
       content.empty? ? text : text + '</think>' + plain(content)
     end
 
+    # Results of tools go in the order of the calls, as in the template, if all of them are text and name their call.
+    def in_order_of_calls(messages)
+      calls = []
+      messages.chunk_while { |a, b| [a, b].all? { |msg| msg.is_a?(Hash) && msg['role'] == 'tool' } }.flat_map do |run|
+        first = run.first
+        next run unless first.is_a?(Hash)
+        calls = Array(first['tool_calls']).filter_map { |call| call['id']&.to_s if call.is_a?(Hash) } if first['role'] == 'assistant'
+        next run if run.size == 1
+        places = run.map { |msg| calls.index(msg['tool_call_id'].to_s) if msg['tool_call_id'] && Array(msg['content']).all? { |part| part.is_a?(String) || part.is_a?(Hash) && part['type'] == 'text' } }
+        places.all? ? run.zip(places).each_with_index.sort_by { |(_, place), i| [place, i] }.map { |(msg, _), _| msg } : run
+      end
+    end
+
     # Whether generation starts inside the reasoning.
     def thinking?(sampling)
       return !sampling.reasoning_off? unless @unfinished
       unfinished_text(@unfinished['content']).empty?
+    end
+
+    # JSON as the template's tojson writes it, with spaces.
+    def self.json(value)
+      case value
+      when Hash then "{#{value.map { |k, v| "#{JSON.generate(k.to_s)}: #{json(v)}" }.join(', ')}}"
+      when Array then "[#{value.map { |v| json(v) }.join(', ')}]"
+      else JSON.generate(value)
+      end
     end
 
     # A rendered prompt without the marks around message text.
@@ -232,7 +254,7 @@ module Citron
       result = "<tool_call>\n<function=#{plain(f['name'])}>\n"
       args.each do |key,value|
         raise ArgumentError, 'invalid parameter name' unless identifier?(key)
-        result << "<parameter=#{plain(key)}>\n#{plain(checked(value.is_a?(String) ? value : JSON.generate(value)))}\n</parameter>\n"
+        result << "<parameter=#{plain(key)}>\n#{plain(checked(value.is_a?(String) ? value : Chat.json(value)))}\n</parameter>\n"
       end
       result + "</function>\n</tool_call>"
     end

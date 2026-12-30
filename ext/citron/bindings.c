@@ -165,5 +165,6 @@ void Init_citron_native(void) {
     citron_init_compute(citron);
     citron_init_weights(citron);
     citron_init_vocab(citron);
+    citron_init_template(citron);
     citron_init_vision(citron);
 }

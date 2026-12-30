@@ -331,6 +331,9 @@ module Citron
       offset
     end
 
+    # Matrices of BF16 values that the file stores as F32.
+    public def wide_tensors = @weights.each_value.map { |_, t,| t }.select(&:wide)
+
     def weight(name, matrix: false)
       key = @layer ? "blk.#{@layer}.#{name}" : name
       return @weights.fetch(key) if @owner

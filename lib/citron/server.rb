@@ -230,8 +230,8 @@ module Citron
 
     # One --model (path), or several from a --config file (config) of which one is
     # resident at a time: a request naming another one unloads the current one first.
-    def initialize(path = nil, config: nil, context_size: ServedModel::DEFAULT_CONTEXT, draft: nil, mmproj: nil, model_id: nil,
-                   reasoning: Sampling::DEFAULT_EFFORT, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4,
+    def initialize(path = nil, config: nil, context_size: ServedModel::DEFAULT_CONTEXT, ngram: nil, draft: nil, mmproj: nil, model_id: nil,
+                   reasoning: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4,
                    cache_ram: 1024, cache_storage: :ram, seed: nil, max_output_tokens: nil, api_key_file: nil, **sampling_options)
       @seed, @max_output_tokens = seed, max_output_tokens
       if api_key_file
@@ -249,7 +249,7 @@ module Citron
         @strict = true
         start_idle_unload if @idle_minutes.positive?
       else
-        @models = [ServedModel.new(path: path, name: model_id, draft: draft, mmproj: mmproj, reasoning: reasoning,
+        @models = [ServedModel.new(path: path, name: model_id, ngram: ngram, draft: draft, mmproj: mmproj, reasoning: reasoning,
                                    context_size: context_size)]
         @strict = false
         build_cache(@models.first)
@@ -535,7 +535,7 @@ module Citron
       unknown = kwargs.compact.keys - TEMPLATE_FIELDS
       raise ArgumentError, "chat_template_kwargs #{unknown.join(', ')} not supported by Citron" unless unknown.empty?
       effort = model.reasoning
-      effort = kwargs['enable_thinking'] ? 'high' : 'off' if kwargs.key?('enable_thinking')
+      effort = kwargs['enable_thinking'] ? model.thinking_effort : 'off' if kwargs.key?('enable_thinking')
       effort = effort_level(kwargs['reasoning_effort']) if kwargs['reasoning_effort']
       effort = effort_level(data['reasoning_effort']) if data['reasoning_effort']
       resume = data.fetch('continue_final_message', false)

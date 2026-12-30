@@ -232,11 +232,16 @@ module Citron
   class Qwen4Verifier
     attr_reader :position, :device
 
-    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, penalties: sampling&.penalties?, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, ngram: nil, &work)
+    # Without the last ones, which only predict further tokens. A file may lack them.
+    def self.layers(model) = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers', 0)
+
+    # The graphs of all layers and of the output, which take no GPU memory yet.
+    def self.graphs(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, penalties: sampling&.penalties?, taps: [], batch: 32,
+                    device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, cached: false)
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
-      layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
-      options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, cached: !!lifetime, prompt_cache_layer: layers-1,
+      layers = Qwen4Verifier.layers(model)
+      options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, cached: cached, prompt_cache_layer: layers-1,
                  ladder: Compute.integrated_gpu?(gpu_index)}
       if ordinary
         groups = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,**options)
@@ -245,6 +250,13 @@ module Citron
         groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,**options)
         groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling,penalties:penalties)
       end
+      groups
+    end
+
+    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, penalties: sampling&.penalties?, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, ngram: nil, &work)
+      groups = graphs(model, capacity, gpu_index: gpu_index, langfix: langfix, candidates: candidates, sampling: sampling, penalties: penalties,
+                      taps: taps, batch: batch, device_features: device_features, prompt_tokens: prompt_tokens, split_ffn: split_ffn,
+                      ordinary: ordinary, looped: looped, cached: !!lifetime)
       embedding = Qwen4Embedding.new(model, ngram: ngram)
       lifetime&.defer { embedding.close }
       bind = lambda do |active,device|

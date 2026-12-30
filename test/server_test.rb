@@ -19,6 +19,7 @@ class ServerTest < Minitest::Test
   Model = Struct.new(:name, :aliases, :reasoning, :draft, :capacity, :vocab, :specials, :mmproj, :tool_start, :tool_end,
                      :end_thinking, :path, :gguf, :governor, :ngram, :images) do
     def names = [name, *aliases]
+    def thinking_effort = 'high'
     def vision? = !mmproj.nil?
     def release; end
   end

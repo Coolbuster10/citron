@@ -32,7 +32,6 @@ module Citron
       # Leave room for the two extra passes' KV and recurrent state at 256K.
       return 128 if looped
       if tokens >= 32_768 && model &&
-         model.metadata['general.file_type'] == 23 &&
          model.metadata.values_at('qwen4exp.embedding_length','qwen4exp.expert_feed_forward_length',
                                   'qwen4exp.expert_count','qwen4exp.expert_used_count') == [2048,512,256,8] &&
          model.tensors['blk.0.ffn_gate_exps.weight']&.type == 'IQ2_XXS' &&
@@ -40,7 +39,6 @@ module Citron
         return 4096
       end
       if model && capacity && capacity <= 65_536 && tokens >= 32_768 &&
-         model.metadata['general.file_type'] == 15 && model.metadata['general.name'] == 'Qwen4-35B-A3B' &&
          model.tensors['blk.0.ffn_gate_exps.weight']&.type == 'IQ4_XS' &&
          model.tensors['blk.0.ffn_down_exps.weight']&.type == 'Q5_K'
         return 4096
@@ -1184,9 +1182,9 @@ module Citron
       @copies = model.metadata.fetch('qwen4exp.hyper_connection.count')
       shard_path = ngram || Qwen4Embedding.ngram_path(model.path)
       shard = GGUF.new(shard_path)
-      # A standalone n-gram table (no split metadata) can serve as the second shard.
-      raise 'expected second Qwen4 shard' unless shard.metadata.fetch('split.no', 1) == 1
-      @table = shard.tensors.fetch('per_layer_token_embd.weight')
+      @table = shard.tensors['per_layer_token_embd.weight'] or raise ArgumentError, "#{File.basename(shard_path)} has no n-gram table"
+      width = model.metadata['qwen4exp.embedding_length_per_layer_input']
+      raise ArgumentError, "the n-gram table is #{@table.dims.first} wide, not #{width}" if width && @table.dims.first != width
       @multipliers, @offsets, @sizes, @per_gram, @eos = %w[layer_multipliers head_offsets head_vocab_sizes heads_per_ngram eos_token_id].map { |k| model.metadata.fetch("qwen4exp.ple.#{k}") }
       depth = @multipliers.size-1
       raise 'invalid PLE hash geometry' unless depth.positive? && @per_gram.positive? &&

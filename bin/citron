@@ -9,7 +9,8 @@ context_set = false
 limit = nil
 context_size = 262_144
 gpu_index = nil
-listen = false
+listen = check = false
+ngram = nil
 server_options = {}
 draft = nil
 langfix = false
@@ -36,6 +37,8 @@ parser = OptionParser.new do |opts|
     end
   end
   opts.on('--model PATH', 'Target GGUF (first shard, required)') { |path| model = path }
+  opts.on('--ngram FILE', "N-gram table GGUF, if it is neither in the model nor its second shard") { |file| ngram = file }
+  opts.on('--check', 'Only say whether the files can be run (exit status 0), or why not') { check = true }
   opts.on('--context-size N', Integer, 'Context capacity in tokens (default 262144)') { |n| context_size, context_set = n, true }
   opts.on('--config FILE', 'Serve the models listed in a JSON file, one resident at a time (with --listen)') { |file| config = file }
   opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 Radeon)') do |index|
@@ -49,7 +52,7 @@ parser = OptionParser.new do |opts|
   opts.separator 'Generation settings (request defaults with --listen)'
   opts.on('--max-output-tokens N', Integer, 'Output token cap (default remaining context)') { |n| limit = n }
   opts.on('--seed N', Integer, 'Sampling seed (default 1, or 42 with --draft; random per request with --listen)') { |v| request_defaults[:seed] = v }
-  opts.on('--reasoning LEVEL', Citron::Sampling::EFFORTS, "Qwen4 effort: off, low, high, xhigh (default #{Citron::Sampling::DEFAULT_EFFORT})") { |v| request_defaults[:reasoning] = v }
+  opts.on('--reasoning LEVEL', Citron::Sampling::EFFORTS, "Qwen4 effort: off, low, high, xhigh (default: that of the file)") { |v| request_defaults[:reasoning] = v }
   opts.on('--temperature N', Float, 'Sampling temperature (default 1.0, or 0.7 with reasoning off; 0 for greedy)') { |v| request_defaults[:temperature] = v }
   opts.on('--reasoning-temperature N', Float, 'Temperature during reasoning (defaults to --temperature)') { |v| request_defaults[:reasoning_temperature] = v }
   opts.on('--top-p P', Float, 'Nucleus probability (default 0.95, or 0.80 with reasoning off)') { |v| request_defaults[:top_p] = v }
@@ -103,12 +106,22 @@ abort parser.to_s unless ARGV.empty?
 abort '--max-output-tokens must be positive' if limit && !limit.positive?
 abort '--context-size must be positive' unless context_size.positive?
 
+if check
+  require_relative '../lib/citron/server'
+  begin
+    Citron::ServedModel.new(path: model, ngram: ngram, draft: draft, context_size: context_size).check
+  rescue StandardError => e
+    abort e.message.lines.first.chomp
+  end
+  exit
+end
+
 begin
   if listen
     abort 'Stdin generation options cannot be used with --listen' unless generation_options.empty?
     abort 'draft file not found' if draft && !File.file?(draft)
     require_relative '../lib/citron/server'
-    models = config ? {config: config} : {context_size: context_size, draft: draft}
+    models = config ? {config: config} : {context_size: context_size, ngram: ngram, draft: draft}
     server = nil
     %w[INT TERM].each do |signal|
       trap(signal) do

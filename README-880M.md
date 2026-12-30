@@ -93,6 +93,11 @@ CITRON_ANY_GPU=1 bin/citron --listen 127.0.0.1:8080 \
   --cache-size 2048 --cache-sessions 2
 ```
 
+The n-gram table may be the second shard, inside the model's only file, or a file of its own that `--ngram FILE` names.
+`--check` says whether Citron can run the files (exit status 0) or why not, without loading them. Citron writes the chats
+itself, so it compares its text with what the file's own chat template writes for conversations of every kind, and refuses a
+file where they differ. How much the model thinks by default is taken from the file.
+
 `--model-id NAME` sets the name a single `--model` server reports (it serves any requested name unless
 `CITRON_STRICT_MODEL=1`). `--cache-ram` is still accepted as an alias of upstream's `--cache-size`.
 

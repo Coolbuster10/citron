@@ -11,6 +11,7 @@ void *citron_buffer_output(VALUE value, size_t bytes);
 void citron_transfer_file(int fd, int64_t pos, char *p, size_t left, int restore, int *busy);
 void citron_init_compute(VALUE citron);
 void citron_init_weights(VALUE citron);
+void citron_init_template(VALUE citron);
 void citron_init_vocab(VALUE citron);
 void citron_init_vision(VALUE citron);
 const struct llama_model *citron_vocab_model(VALUE vocab);

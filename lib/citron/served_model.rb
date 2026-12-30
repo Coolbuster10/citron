@@ -1,5 +1,7 @@
 require 'json'
 require_relative '../citron'
+require_relative 'chat_format'
+require_relative 'images'
 
 module Citron
   # One model a server can serve: its files, request defaults, tokenizer, and the
@@ -34,7 +36,7 @@ module Citron
         raise ArgumentError, "#{file}: #{label}: name and model are required" unless entry['name'].is_a?(String) && entry['model'].is_a?(String)
         paths = %w[model ngram draft mmproj].to_h { |key| [key, entry[key] && File.expand_path(entry[key], base)] }
         new(name: entry['name'], aliases: entry.fetch('aliases', []), path: paths['model'], ngram: paths['ngram'],
-            draft: paths['draft'], mmproj: paths['mmproj'], reasoning: entry.fetch('reasoning', Sampling::DEFAULT_EFFORT),
+            draft: paths['draft'], mmproj: paths['mmproj'], reasoning: entry['reasoning'],
             context_size: entry.fetch('context_size', DEFAULT_CONTEXT))
       rescue ArgumentError, IOError, SystemCallError, RuntimeError => e
         raise ArgumentError, e.message.start_with?(file) ? e.message : "#{file}: #{label}: #{e.message}"
@@ -47,9 +49,9 @@ module Citron
 
     # name: nil takes the model's general.name (--model-id sets it for a single --model).
     def initialize(path:, name: nil, aliases: [], ngram: nil, draft: nil, mmproj: nil,
-                   reasoning: Sampling::DEFAULT_EFFORT, context_size: DEFAULT_CONTEXT)
+                   reasoning: nil, context_size: DEFAULT_CONTEXT)
       raise ArgumentError, 'aliases must be an array of names' unless aliases.is_a?(Array) && aliases.all? { |a| a.is_a?(String) && !a.empty? }
-      raise ArgumentError, "reasoning must be one of #{Sampling::EFFORTS.join(', ')}" unless Sampling::EFFORTS.include?(reasoning)
+      raise ArgumentError, "reasoning must be one of #{Sampling::EFFORTS.join(', ')}" unless reasoning.nil? || Sampling::EFFORTS.include?(reasoning)
       raise ArgumentError, 'context_size must be a positive integer' unless context_size.is_a?(Integer) && context_size.positive?
       {'model' => path, 'ngram' => ngram || Qwen4Embedding.ngram_path(path), 'draft' => draft, 'mmproj' => mmproj}.each do |key, file|
         raise ArgumentError, "#{key} file not found: #{file}" if file && !File.file?(file)
@@ -59,13 +61,19 @@ module Citron
       Generation.validate_model(@gguf, @capacity)
       @name = name || @gguf.metadata.fetch('general.name', File.basename(path, '.gguf'))
       @aliases = aliases
-      @vocab = Vocab.open(path)
+      @vocab = Vocab.open(path, (@ngram if ngram && ngram != Qwen4Embedding.ngram_path(path)))
+      # The levels that the file's own template uses when nobody says one.
+      @format = ChatFormat.of(@gguf, @vocab)
+      @reasoning ||= @format.default
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
       # Longest first, the order in which llama.cpp matches them.
       @specials = Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize }
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab, s).fetch(0) }
       @governor = DFlash2::Governor.new if draft
     end
+
+    # The level for a request that only asks for thinking.
+    def thinking_effort = @format.thinking
 
     def names = [@name, *@aliases]
 
@@ -74,6 +82,19 @@ module Citron
     # The image encoder, opened on first use while the model is resident.
     def images
       @images ||= Images.new(@mmproj, @vocab, @gguf.metadata.fetch('qwen4exp.embedding_length')) if @mmproj
+    end
+
+    # Raises for anything in the files that could not be run, without taking GPU memory or reading the weights.
+    def check
+      draft = DraftGraph.new(@draft, 8, target: @gguf) if @draft
+      batch = Qwen4.prefill_batch(@capacity, model: @gguf, capacity: @capacity, verifier: !!draft)
+      graphs = Qwen4Verifier.graphs(@gguf, @capacity, batch: batch, taps: draft ? draft.taps : [], ordinary: !draft,
+                                    device_features: true, cached: true)
+      embedding = Qwen4Embedding.new(@gguf, ngram: @ngram)
+      embedding.next_token(0) # raises for a type that rows cannot be read from
+      File.open(@path, 'rb') { |io| graphs.flat_map(&:wide_tensors).uniq(&:name).each { |t| Weights.check_wide(io, t) } }
+    ensure
+      embedding&.close
     end
 
     # Free the parts that only matter while the model is resident.
