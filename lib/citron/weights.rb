@@ -30,6 +30,13 @@ module Citron
       data
     end
 
+    # The BF16 values of F32 data that holds nothing more precise.
+    def self.exact_bf16(data, name)
+      low, high = data.unpack('S<*').partition.with_index { |_, i| i.even? }
+      raise "#{name} is F32 with more precision than BF16" unless low.all?(&:zero?)
+      high.pack('S<*')
+    end
+
     def self.load(io, tensor, dest, expand, tile_words: nil)
       io.seek(tensor.offset)
       cols = tensor.dims.first
@@ -46,7 +53,8 @@ module Citron
       buffer = String.new(encoding: Encoding::BINARY)
       (0...rows).step(chunk) do |start|
         count = [chunk, rows - start].min
-        data = read_exact(io, count * stride, buffer)
+        data = read_exact(io, count * stride * (tensor.wide ? 2 : 1), buffer)
+        data = exact_bf16(data, tensor.name) if tensor.wide
         if tile_words == :half_planes
           bf16_planes(data, dest + start*stride, count*cols)
         elsif tile_words == :compact

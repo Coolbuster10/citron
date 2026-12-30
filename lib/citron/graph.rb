@@ -331,11 +331,12 @@ module Citron
       offset
     end
 
-    def weight(name)
+    def weight(name, matrix: false)
       key = @layer ? "blk.#{@layer}.#{name}" : name
       return @weights.fetch(key) if @owner
       @weights[key] ||= begin
         t = @model.tensors.fetch(key)
+        t = t.narrow if matrix && t.type == 'F32'
         tile = tile_formats[t.type]
         expand = !%w[F32 F16].include?(t.type) && !tile
         if tile
@@ -353,6 +354,7 @@ module Citron
 
     def fused_projection(x, first, second: nil, residual: 0, extra: [])
       offset, t = first
+      raise "unsupported F32 matrix #{t.name}" if t.type == 'F32' # the shaders would read it as FP16
       cols, rows = t.dims
       raise 'unsupported projection dimensions' unless cols % 256 == 0 && rows % 4 == 0 && rows/4 <= 65535
       qx = @quantized[x] ||= begin
@@ -374,7 +376,7 @@ module Citron
     end
 
     def matrix(name, x)
-      fused_projection(x, weight(name + '.weight'))
+      fused_projection(x, weight(name + '.weight', matrix: true))
     end
 
     def output_projection(x) = matrix('output', x)

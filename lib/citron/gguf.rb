@@ -1,6 +1,11 @@
 module Citron
   class GGUF
-    Tensor = Struct.new(:name, :dims, :type, :offset)
+    Tensor = Struct.new(:name, :dims, :type, :offset, :wide) do
+      # Some files store BF16 matrices as F32. Weights.load checks that nothing is lost.
+      def narrow
+        dup.tap { |t| t.type, t.wide = 'BF16', true }
+      end
+    end
     TYPES = %w[F32 F16 Q4_0 Q4_1 - - Q5_0 Q5_1 Q8_0 Q8_1 Q2_K Q3_K Q4_K Q5_K Q6_K Q8_K IQ2_XXS IQ2_XS IQ3_XXS IQ1_S IQ4_NL IQ3_S IQ2_S IQ4_XS I8 I16 I32 I64 F64 IQ1_M BF16].freeze
     FORMATS = %w[C c S< s< L< l< e C].concat([nil, nil, 'Q<', 'q<', 'E']).freeze
     SIZES = [1, 1, 2, 2, 4, 4, 4, 1, nil, nil, 8, 8, 8].freeze
@@ -21,6 +26,7 @@ module Citron
         count.times do
           name = string
           dims = read(8 * number(4)).unpack('Q<*')
+          dims.pop while dims.size > 1 && dims.last == 1 # some writers always store four
           type = number(4)
           @tensors[name] = Tensor.new(name, dims, TYPES.fetch(type, type.to_s), number(10))
         end
