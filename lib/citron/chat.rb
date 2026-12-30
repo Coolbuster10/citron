@@ -23,11 +23,12 @@ module Citron
     # attachments) then become a note, so a conversation can go on without them.
     # keep_reasoning: false drops the reasoning before the last user turn.
     # resume: the last message is an unfinished answer that the model goes on with.
-    def initialize(messages, tools, choice, images: true, keep_reasoning: true, resume: false)
+    # shown: the tools that the prompt describes, if not all that may be called.
+    def initialize(messages, tools, choice, images: true, keep_reasoning: true, resume: false, shown: nil)
       @see_images = images
       @keep_reasoning = keep_reasoning
       raise ArgumentError, 'messages must be a nonempty array' unless messages.is_a?(Array) && !messages.empty?
-      raise ArgumentError, 'tool_choice must be auto or none' unless %w[auto none].include?(choice)
+      raise ArgumentError, 'tool_choice must be auto or none, a tool call cannot be forced' unless %w[auto none].include?(choice)
       raise ArgumentError, 'tools must be an array' unless tools.is_a?(Array)
       @messages = messages
       if resume
@@ -39,12 +40,13 @@ module Citron
         @unfinished = nil if @unfinished.values_at('reasoning_content','content').all? { |part| unfinished_text(part).empty? }
       end
       @tools = choice == 'none' ? [] : tools
+      @shown = shown.is_a?(Array) && !@tools.empty? ? shown : @tools
       @schemas = @tools.to_h do |tool|
         f = tool['function'] if tool.is_a?(Hash) && tool['type'] == 'function'
         raise ArgumentError, 'expected a function tool definition' unless f.is_a?(Hash) && identifier?(f['name'])
-        params = f.fetch('parameters', {})
-        raise ArgumentError, 'expected function parameters schema' unless params.is_a?(Hash) && params.fetch('properties',{}).is_a?(Hash)
-        [f['name'],params.fetch('properties',{})]
+        params = f['parameters'] || {}
+        raise ArgumentError, 'expected function parameters schema' unless params.is_a?(Hash) && (params['properties'] || {}).is_a?(Hash)
+        [f['name'],params['properties'] || {}]
       end
     end
 
@@ -55,10 +57,10 @@ module Citron
 
     def prompt(sampling)
       header = "<|im_start|>system\nReasoning effort is set to #{Sampling::DEFAULT_EFFORT}."
-      unless @tools.empty?
+      unless @shown.empty?
         header << "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
         header << "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
-        @tools.each { |tool| header << "#{plain(Chat.json(tool))}\n" }
+        @shown.each { |tool| header << "#{plain(Chat.json(tool))}\n" }
         header << "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
         header << "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>"
       end
@@ -79,7 +81,7 @@ module Citron
             IMAGE
           end.join
         end
-        content = '' if content.nil? && role == 'assistant' && msg['tool_calls'].is_a?(Array)
+        content = '' if content.nil? && role == 'assistant'
         unless msg['content'].is_a?(Array)
           checked(content)
           content = plain(role == 'assistant' ? content.strip : content)
@@ -87,7 +89,7 @@ module Citron
         if role == 'assistant'
           reasoning = i < last_user ? '' : checked(msg['reasoning_content'] || '').strip
           content = "<think>#{plain(reasoning)}</think>#{content}"
-          calls = msg.fetch('tool_calls', [])
+          calls = msg['tool_calls'] || []
           raise ArgumentError, 'tool_calls must be an array' unless calls.is_a?(Array)
           calls.each { |call| content << render_call(call) }
         elsif role == 'tool'

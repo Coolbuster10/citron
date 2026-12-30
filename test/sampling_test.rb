@@ -57,10 +57,31 @@ class SamplingTest < Minitest::Test
   end
 
   def test_invalid_arguments
-    [{reasoning: 'medium'}, {temperature: -1}, {reasoning_temperature: -0.1},
-     {reasoning_temperature: Float::NAN}, {top_k: 65}, {top_p: 0},
-     {min_p: 1.1}, {presence_penalty: Float::NAN}, {repetition_penalty: 0}].each do |args|
+    [{reasoning: 'medium'}, {temperature: Float::INFINITY}, {reasoning_temperature: Float::NAN}, {top_k: '5'},
+     {presence_penalty: Float::NAN}].each do |args|
       assert_raises(ArgumentError) { Citron::Sampling.new(**args) }
+    end
+  end
+
+  # What llama.cpp accepts is accepted, as the nearest value that is possible here.
+  def test_nearest_values
+    capture_io do
+      [[:top_k,0,64],[:top_k,-1,64],[:top_k,65,64],[:top_k,64,64],[:top_k,40.0,40],[:top_p,0,0],[:top_p,1.5,1],[:min_p,1.1,1],[:min_p,-1,0],
+       [:temperature,-1,0],[:reasoning_temperature,-0.1,0],[:repetition_penalty,0,1.0],[:presence_penalty,-2,-2]].each do |name,value,used|
+        assert_equal used, Citron::Sampling.new(name=>value).public_send(name), "#{name} #{value}"
+      end
+    end
+  end
+
+  # As in llama.cpp, the temperature does not change which tokens top-p and min-p keep.
+  def test_the_temperature_comes_last
+    row = [12,0.0,13,Math.log(0.5),14,Math.log(0.1)].pack('L<e'*3)
+    [0.2,1,2].each do |temperature|
+      [{min_p: 0.25}, {top_p: 0.8}].each do |filter|
+        p = Citron::Sampling.new(temperature: temperature, **filter).target(row)
+        assert_equal [12,13], p.keys
+        assert_in_delta 0.5**(1.0/temperature), p[13]/p[12], 1e-6
+      end
     end
   end
 

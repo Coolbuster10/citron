@@ -1,8 +1,11 @@
+require_relative 'notice'
+
 module Citron
   class Sampling
     EFFORTS = %w[off low high xhigh].freeze
     DEFAULT_EFFORT = 'high'.freeze
     HISTORY = 64
+    MOST = 64   # candidates that the GPU returns
     attr_reader :temperature, :reasoning_temperature, :top_k, :top_p, :min_p, :presence_penalty, :repetition_penalty
 
     def self.for_prompt(text, raw_prompt: false, reasoning: nil, **options)
@@ -15,22 +18,21 @@ module Citron
                    min_p: 0.0, presence_penalty: nil, repetition_penalty: 1.0)
       raise ArgumentError, 'unknown reasoning effort' if reasoning && !EFFORTS.include?(reasoning)
       @reasoning = reasoning
-      @temperature = Float(temperature || (reasoning == 'off' ? 0.7 : 1.0))
-      @reasoning_temperature = Float(reasoning_temperature) unless reasoning_temperature.nil?
-      @top_k = Integer(top_k || 20)
-      @top_p = Float(top_p || (reasoning == 'off' ? 0.80 : 0.95))
-      @min_p = min_p
-      @presence_penalty = presence_penalty || (reasoning == 'off' ? 1.5 : 0.0)
-      @repetition_penalty = repetition_penalty
-      raise ArgumentError, 'temperature must be finite and nonnegative' unless @temperature.finite? && @temperature >= 0
-      if @reasoning_temperature && !(@reasoning_temperature.finite? && @reasoning_temperature >= 0)
-        raise ArgumentError, 'reasoning_temperature must be finite and nonnegative'
-      end
-      raise ArgumentError, 'top-k must be between 1 and 64' unless @top_k.between?(1,64)
-      raise ArgumentError, 'top-p must be greater than 0 and at most 1' unless @top_p.positive? && @top_p <= 1
-      raise ArgumentError, 'min-p must be between 0 and 1' unless @min_p.between?(0,1)
-      raise ArgumentError, 'presence penalty must be finite' unless @presence_penalty.finite?
-      raise ArgumentError, 'repetition penalty must be finite and positive' unless @repetition_penalty.finite? && @repetition_penalty.positive?
+      # Every number that llama.cpp accepts, with its meaning there, or the nearest that is possible here.
+      @temperature = nearest('temperature', temperature || (reasoning == 'off' ? 0.7 : 1.0)) { |v| [v,0].max }
+      @reasoning_temperature = nearest('reasoning_temperature', reasoning_temperature) { |v| [v,0].max } unless reasoning_temperature.nil?
+      @top_k = nearest('top_k', top_k || 20) { |v| v.to_i.between?(1,MOST) ? v.to_i : MOST }   # 0 and below: no limit
+      @top_p = nearest('top_p', top_p || (reasoning == 'off' ? 0.80 : 0.95)) { |v| v.clamp(0,1) }
+      @min_p = nearest('min_p', min_p) { |v| v.clamp(0,1) }
+      @presence_penalty = nearest('presence_penalty', presence_penalty || (reasoning == 'off' ? 1.5 : 0.0)) { |v| v }
+      @repetition_penalty = nearest('repetition_penalty', repetition_penalty) { |v| v.positive? ? v : 1.0 }
+    end
+
+    private def nearest(name, value)
+      raise ArgumentError, "#{name} must be a finite number" unless value.is_a?(Numeric) && value.finite?
+      near = yield(value)
+      Notice.once("#{name} #{value} is not possible, #{near} is used") unless near == value
+      near
     end
 
     # Formatted chat begins generation just after <think> or </think>. For raw
@@ -70,20 +72,20 @@ module Citron
     def reasoning_off? = @reasoning == 'off'
     def penalties? = !@presence_penalty.zero? || @repetition_penalty != 1.0
 
+    # In llama.cpp's order: top-p and min-p choose by the model's own probabilities, then comes the temperature.
     def self.distribution(ids, logits, temp, top_p=1.0, min_p=0.0)
       peak = logits.max
       return {ids[logits.index(peak)]=>1.0} if temp.zero?
-      values = logits.map { |v| Math.exp((v-peak)/temp) }
-      limit = top_p*values.sum
-      count = 0.0
-      probs = {}
-      ids.each_with_index do |id,i|
-        break if values[i] < min_p
-        probs[id] = values[i]
-        count += values[i]
-        break if count >= limit
+      kept = ids.size
+      if top_p < 1 || min_p.positive?
+        values = logits.map { |v| Math.exp(v-peak) }
+        limit, count = top_p*values.sum, 0.0
+        kept = values.index { |v| (count += v) >= limit }&.succ || kept if top_p < 1
+        kept = [values.first(kept).index { |v| v < min_p } || kept, 1].max
       end
-      probs.transform_values { |v| v/count }
+      values = logits.first(kept).map { |v| Math.exp((v-peak)/temp) }
+      sum = values.sum
+      ids.first(kept).zip(values).to_h { |id,v| [id,v/sum] }
     end
 
     def target(row)

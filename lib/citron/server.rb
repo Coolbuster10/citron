@@ -194,8 +194,9 @@ module Citron
     UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.expand_path("../../#{p}", __dir__) }.freeze
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
 
-    # Everything a generation request may contain. A setting that this server cannot
-    # honor is refused, so that a client never believes it had an effect.
+    RANDOM_SEED = 0xffffffff   # llama.cpp's, also written as -1
+
+    # The fields of a generation request that have an effect here.
     REQUEST_FIELDS = (SAMPLE_FIELDS + %w[
       model messages prompt tools tool_choice chat_template_kwargs reasoning_effort continue_final_message
       add_generation_prompt thinking_budget_tokens repeat_penalty seed stop max_tokens max_completion_tokens n_predict cache_prompt
@@ -205,15 +206,18 @@ module Citron
     # stream comments (one second), and arming llama.cpp's control endpoint (absent here).
     INERT_FIELDS = %w[user metadata store service_tier safety_identifier id_slot verbose response_fields
                       sse_ping_interval reasoning_control].freeze
-    # Unsupported settings, with the values that leave them off.
+    # They promise the form of the answer. A client would take anything else for that form, so these are refused.
+    PROMISES = {'grammar' => [''], 'json_schema' => [], 'response_format' => [{'type' => 'text'}]}.freeze
+    # Other settings are ignored with a line in the log, so that a newer client still gets its answer.
+    # These values leave them off anyway.
     OFF_VALUES = {
       'n' => [1], 'logprobs' => [false], 'top_logprobs' => [0], 'n_probs' => [0], 'logit_bias' => [{}, []], 'echo' => [false],
-      'suffix' => [''], 'grammar' => [''], 'response_format' => [{'type' => 'text'}], 'parallel_tool_calls' => [true],
+      'suffix' => [''], 'parallel_tool_calls' => [true],
       'frequency_penalty' => [0], 'dry_multiplier' => [0], 'xtc_probability' => [0], 'dynatemp_range' => [0],
       'typical_p' => [1], 'typ_p' => [1], 'mirostat' => [0], 'repeat_last_n' => [Sampling::HISTORY],
       'reasoning_format' => %w[auto deepseek], 'backend_sampling' => [false]
     }.freeze
-    TEMPLATE_FIELDS = %w[enable_thinking reasoning_effort preserve_thinking].freeze
+    TEMPLATE_FIELDS = %w[enable_thinking reasoning_effort preserve_thinking tools].freeze
 
     def self.listen(path, host: '127.0.0.1', port: 8080, **options)
       ui = UI_DIRS.find { |dir| File.file?(File.join(dir, 'index.html')) }
@@ -416,11 +420,13 @@ module Citron
     end
 
     # OpenAI's effort names onto Qwen 4's levels (off, low, high, xhigh).
-    EFFORT_ALIASES = {'none' => 'off', 'minimal' => 'off', 'medium' => 'high'}.freeze
+    EFFORT_ALIASES = {'none' => 'off', 'minimal' => 'off', 'medium' => 'high', 'max' => 'xhigh'}.freeze
 
-    def effort_level(value)
-      raise ArgumentError, "reasoning_effort must be one of #{(Sampling::EFFORTS + EFFORT_ALIASES.keys).join(', ')}" unless value.is_a?(String)
-      EFFORT_ALIASES.fetch(value, value)
+    def effort_level(value, otherwise)
+      level = EFFORT_ALIASES.fetch(value, value)
+      return level if Sampling::EFFORTS.include?(level)
+      Notice.once("reasoning_effort #{value.inspect} is unknown and ignored")
+      otherwise
     end
 
     # One line per request in FastFlowLM's format (what llm watch parses), then the
@@ -510,7 +516,7 @@ module Citron
         text = data['content']
         raise ArgumentError, 'expected text content' unless text.is_a?(String)
         special, parse = data.fetch('add_special', false), data.fetch('parse_special', true)
-        raise ArgumentError, 'with_pieces is not supported by Citron' if data['with_pieces']
+        Notice.once('with_pieces is not supported and ignored') if data['with_pieces']
         {tokens: text.empty? && !special ? [] : Vocab.tokens(model.vocab, text, parse, special)}
       when '/detokenize'
         ids = data['tokens']
@@ -532,29 +538,25 @@ module Citron
     def chat_request(model, data, options = {})
       kwargs = data.fetch('chat_template_kwargs', {})
       raise ArgumentError, 'expected a chat_template_kwargs object' unless kwargs.is_a?(Hash)
-      unknown = kwargs.compact.keys - TEMPLATE_FIELDS
-      raise ArgumentError, "chat_template_kwargs #{unknown.join(', ')} not supported by Citron" unless unknown.empty?
+      kwargs = kwargs.compact
+      (kwargs.keys - TEMPLATE_FIELDS).each { |name| Notice.once("chat_template_kwargs #{name.inspect} is not supported and ignored") }
       effort = model.reasoning
       effort = kwargs['enable_thinking'] ? model.thinking_effort : 'off' if kwargs.key?('enable_thinking')
-      effort = effort_level(kwargs['reasoning_effort']) if kwargs['reasoning_effort']
-      effort = effort_level(data['reasoning_effort']) if data['reasoning_effort']
+      effort = effort_level(kwargs['reasoning_effort'], effort) if kwargs['reasoning_effort']
+      effort = effort_level(data['reasoning_effort'], effort) if data['reasoning_effort']
       resume = data.fetch('continue_final_message', false)
       raise ArgumentError, 'continue_final_message must be boolean' unless [true,false].include?(resume)
-      if data.fetch('add_generation_prompt', !resume) == resume
-        raise ArgumentError, 'exactly one of continue_final_message and add_generation_prompt must be true'
-      end
+      raise ArgumentError, 'continue_final_message and add_generation_prompt cannot both be true' if resume && data['add_generation_prompt']
       [Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), images: model.vision?,
-                keep_reasoning: kwargs['preserve_thinking'] != false, resume: resume),
+                keep_reasoning: kwargs['preserve_thinking'] != false, resume: resume, shown: kwargs['tools']),
        Sampling.new(reasoning: effort, draft: model.draft, **@sampling_options.merge(options))]
     end
 
-    # Refuse the settings of a generation request that would have no effect.
     def check_fields(data)
       data.each do |name, value|
-        next if REQUEST_FIELDS.include?(name) || INERT_FIELDS.include?(name)
-        off = OFF_VALUES[name] or raise ArgumentError, "#{name} is not supported by Citron"
-        next if off.include?(value)
-        raise ArgumentError, "#{name} is not supported by Citron (only #{off.map { |v| JSON.generate(v) }.join(' or ')} is accepted)"
+        next if REQUEST_FIELDS.include?(name) || INERT_FIELDS.include?(name) || OFF_VALUES[name]&.include?(value) || PROMISES[name]&.include?(value)
+        raise ArgumentError, "#{name} is not supported by Citron, which cannot hold an answer to a given form" if PROMISES.key?(name)
+        Notice.once("#{name.inspect} is not supported and ignored")
       end
     end
 
@@ -573,7 +575,6 @@ module Citron
       options = data.slice(*SAMPLE_FIELDS).transform_keys(&:to_sym)
       options[:repetition_penalty] ||= data['repeat_penalty'] if data.key?('repeat_penalty')
       raise ArgumentError, 'sampling parameters must be numeric' unless options.values.all? { |v| v.is_a?(Numeric) }
-      raise ArgumentError, 'top_k must be an integer' if options.key?(:top_k) && !options[:top_k].is_a?(Integer)
       if chat
         conversation, sampling = chat_request(model, data, options)
       else
@@ -586,17 +587,19 @@ module Citron
       raise ContextOverflow.new(ids.length, model.capacity) unless room.positive?
       pre_encode = data['n_predict'] == 0 && !data.key?('max_tokens') && !data.key?('max_completion_tokens')
       limit = data.fetch('max_completion_tokens') { data.fetch('max_tokens') { data.fetch('n_predict', @max_output_tokens || room) } }
-      limit = room if limit == -1 && !data.key?('max_completion_tokens')
+      limit = room if limit == -1
       raise ArgumentError, 'expected a positive integer token limit' unless pre_encode || (limit.is_a?(Integer) && limit.positive?)
       limit = [room, limit].min
       # Without --seed or a seed in the request, each request samples with its own.
-      seed = data.fetch('seed') { @seed || SecureRandom.random_number(1 << 31) }
+      seed = data.fetch('seed') { @seed || RANDOM_SEED }
       raise ArgumentError, 'seed must be an integer' unless seed.is_a?(Integer)
+      seed = SecureRandom.random_number(1 << 31) if seed & RANDOM_SEED == RANDOM_SEED
       budget = data.fetch('thinking_budget_tokens', -1)
       raise ArgumentError, 'thinking_budget_tokens must be an integer of at least -1' unless budget.is_a?(Integer) && budget >= -1
       stops = data['stop'] || []
       stops = [stops] if stops.is_a?(String)
-      raise ArgumentError, 'stop expects up to four nonempty strings' unless stops.is_a?(Array) && stops.size <= 4 && stops.all? { |s| s.is_a?(String) && !s.empty? }
+      raise ArgumentError, 'stop expects strings' unless stops.is_a?(Array) && stops.all?(String)
+      stops = stops.reject(&:empty?)
       stream_options = data.fetch('stream_options', {})
       raise ArgumentError, 'expected an object for stream_options' unless stream_options.is_a?(Hash)
 

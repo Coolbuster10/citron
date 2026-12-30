@@ -232,7 +232,7 @@ class ServerTest < Minitest::Test
     assert_equal 400,ask.([user])
     assert_equal 400,ask.([user,{role:'assistant',content:'',tool_calls:[{}]}])
     assert_equal 400,ask.([user,{role:'assistant',content:'The'}],add_generation_prompt:true)
-    assert_equal 400,ask.([user],continue_final_message:false)
+    assert_equal 200,ask.([user],continue_final_message:false)   # as llama.cpp
   end
 
   def test_message_text_never_becomes_a_delimiter
@@ -336,18 +336,63 @@ class ServerTest < Minitest::Test
     ENV.delete('CITRON_STRICT_MODEL')
   end
 
-  def test_refuses_settings_it_cannot_honor
-    message = {messages:[{role:'user',content:'x'}],max_tokens:1}
-    {grammar:'root ::= "yes"', json_schema:{type:'object'}, response_format:{type:'json_object'}, logprobs:true, n:2,
-     logit_bias:{'5'=>1}, frequency_penalty:0.5, parallel_tool_calls:false, tool_choice:'required', top_k:0,
-     mirostat:2, invented_setting:1, chat_template_kwargs:{invented:1}}.each do |name,value|
-      status,body = request(message.merge(name=>value))
-      assert_equal 400,status,name
-      assert_includes JSON.parse(body).dig('error','message').tr('-','_'),(name == :chat_template_kwargs ? 'invented' : name.to_s)
+  # Every request that Unsloth Desktop sends gets an answer, without a model.
+  LIST = JSON.parse(File.read(File.join(__dir__, 'unsloth_requests.json')))
+  TOOL = LIST['answered']['tools'][1]['tools'][0]
+
+  def test_every_request_is_answered
+    LIST['answered'].each do |name, (path, data)|
+      status, body = nil
+      capture_io { status, body = request(data, path, pieces: %w[x y]) }
+      assert_equal 200, status, "#{name}: #{body}"
+      refute_includes body, '"error"', name
     end
-    # Values that leave a setting off, null, and fields that cannot change the answer.
-    assert_equal 200,request(message.merge(grammar:'', response_format:{type:'text'}, logprobs:false, n:1, logit_bias:{},
-                                           frequency_penalty:0.0, seed:nil, user:'x', id_slot:0, tool_choice:'auto')).first
+  end
+
+  def test_every_value_that_unsloth_allows
+    chat = LIST['answered']['chat'][1]
+    used = Hash.new { |all, field| all[field] = [] }
+    LIST['ranges'].each do |field, values|
+      values.each do |value|
+        capture_io do
+          status, body = request(chat.merge(field => value), pieces: ['x']) { |sampling, *| used[field] << sampling }
+          assert_equal 200, status, "#{field} #{value}: #{body}"
+        end
+      end
+    end
+    assert_equal [64, 64, 1, 20, 40, 64, 64, 64], used['top_k'].map(&:top_k)
+    row = [7,3.0, 8,2.0, 9,1.0].pack('L<eL<eL<e')
+    assert_equal [1, 1, 1, 3], used['top_p'].map { |s| s.instance_eval { @min_p = 0 }; s.target(row).size }
+    assert_equal [3, 3, 1], used['min_p'].map { |s| s.instance_eval { @top_p = 1.0 }; s.target(row).size }
+    assert_equal({7=>1.0}, used['temperature'][0].target(row))
+  end
+
+  def test_what_is_not_possible_is_logged_once
+    Citron::Notice.instance_variable_get(:@told).clear
+    chat = LIST['answered']['chat'][1].merge('top_k'=>0, 'min_p'=>0, 'a_later_field'=>1)
+    _, log = capture_io { 3.times { request(chat, pieces: ['x']) } }
+    assert_equal ['citron: "a_later_field" is not supported and ignored', 'citron: top_k 0 is not possible, 64 is used'],
+                 log.lines(chomp: true).grep(/not (supported|possible)/)
+  end
+
+  def test_a_promised_form_is_refused
+    chat = LIST['answered']['chat'][1].merge('tools'=>[TOOL])
+    LIST['refused'].each do |field, values|
+      values.each do |value|
+        status, body = request(chat.merge(field => value))
+        assert_equal 400, status, field
+        assert_includes JSON.parse(body).dig('error','message'), field
+      end
+    end
+  end
+
+  def test_the_prompt_shows_the_tools_that_it_should
+    path, data = LIST['answered']['more tools may be called than the prompt shows']
+    chat = Citron::Chat.new(data['messages'], data['tools'], 'auto', shown: data['chat_template_kwargs']['tools'])
+    prompt = chat.prompt(Citron::Sampling.new)
+    assert_includes prompt, '"lookup"'
+    refute_includes prompt, '"now"'
+    assert_equal %w[lookup now], chat.instance_variable_get(:@schemas).keys
   end
 
   def test_thinking_budget_ends_the_reasoning_and_goes_on_with_the_answer
@@ -639,7 +684,7 @@ class ServerTest < Minitest::Test
       request({messages:[{role:'user',content:'Hi'}]}.merge(params)) { |sampling,_,_| efforts << [sampling.instance_variable_get(:@reasoning), expected] }
     end
     efforts.each { |got, expected| assert_equal expected, got }
-    assert_equal 400, request({messages:[{role:'user',content:'Hi'}], reasoning_effort:'extreme'})[0]
+    request({messages:[{role:'user',content:'Hi'}], reasoning_effort:'extreme'}) { |sampling,_,_| assert_equal 'off', sampling.instance_variable_get(:@reasoning) }   # the model's own
   end
 
   # llm watch parses this line with FastFlowLM's pattern (FLM_RE in ~/.local/bin/llm).
